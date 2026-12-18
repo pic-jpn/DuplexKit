@@ -19,7 +19,7 @@
   - **1. セットアップ画面**: 話者・参照音声 WAV・ペルソナ・AEC・音量を事前設定＆ローカル保存
   - **2. 全幅デモ画面**: 上段（ユーザー入力波形）と下段（AI 出力波形＋リアルタイムテキスト）を 20ms 解像度で完全時間同期表示し、Double-Talk・相槌（緑波形）・Barge-in（赤マーカー）を可視化
 - **モデル非依存アダプタ構成**: [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)（Layer 1）＋ `kv_profiles.py`（Layer 2）により、Gemma 4 のような Causal Streaming Audio Encoder（Mode 1）と Non-Causal Encoder（Mode 2）を透過的に扱えます。
-- **超低遅延ゼロショット TTS**: [`speech.cpp`](https://github.com/ggml-org/speech.cpp)（Irodori-TTS v5 + `w384-48k`）と連携し、TTS 初回生成 ~30–110ms で自然な日本語発話を合成します。
+- **超低遅延ゼロショット TTS**: [`speech.cpp`](https://github.com/nyosegawa/speech.cpp)（[Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`）と連携し、TTS 初回生成 ~30–110ms で自然な日本語発話を合成します。
 - **1 モデル共有マルチエージェント対応**: `n_seq_max=4` による KV シーケンス分離で、1 つの GPU モデル上で 2 体の AI 同士がリアルタイムに全二重会話するデモ（`scripts/record_ai_to_ai_demo.py`）も動作します。
 
 ---
@@ -51,7 +51,7 @@ flowchart TB
     R2 <-->|"HTTP /v1/audio/speech (:7860)"| N2
 ```
 
-より詳細な設計背景については [Architecture.md](Architecture.md) および [Design.md](Design.md) を参照してください。
+より詳細な設計背景については [Architecture.md](Architecture.md) を参照してください。
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TB
    - `%LOCALAPPDATA%\DuplexKit\models\` — 推奨モデル：
      - `gemma-4-E4B-it-Q8_0.gguf`（約 7.7 GB、16 GB VRAM 推奨）
      - `mmproj-gemma-4-E4B-it-BF16.gguf`（約 946 MB）
-   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — `speech.exe`（`irodori-tts-v5-pdd2` + `w384-48k`）
+   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) の `speech.exe`（[`irodori-tts-v5-pdd2`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) + `w384-48k`）
 
 3. **参照音声 WAV の用意（重要）**
    - **音声の権利関係への配慮から、本リポジトリには参照音声ファイルを含めていません。**
@@ -127,6 +127,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -Mock
 
 - **[duplex.cpp](https://github.com/pic-jpn/duplex.cpp)** — 本プロジェクトのネイティブ C/C++ Streaming KV シム
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — GGUF 推論エンジン & `mtmd` マルチモーダル音声エンコーダ
-- **[speech.cpp](https://github.com/ggml-org/speech.cpp)** — 高速ネイティブ TTS サーバー（Irodori-TTS v5）
+- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — 高速ネイティブ TTS サーバー（Irodori-TTS v5 実行基盤）
+- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)** — 日本語ゼロショット TTS モデル（[`dena-ai/Irodori-TTS-v5-Small-PDD-2step`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) を含む）
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — フルデュプレックス音声対話の先駆的モデル
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — ターンテイキング予測研究

@@ -382,7 +382,7 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--llm-backend", choices=["hf", "openai_compat", "llama_cpp", "mock"], default="llama_cpp")
-    parser.add_argument("--tts-backend", choices=["speech_cpp", "wsl_irodori", "http", "formant_mock", "local_miotts"], default="speech_cpp")
+    parser.add_argument("--tts-backend", choices=["speech_cpp", "wsl_irodori", "http", "formant_mock"], default="speech_cpp")
     parser.add_argument("--llm-model", type=str, default="google/gemma-4-E4B-it")
     parser.add_argument("--speaker-id", type=str, default="spk_bright_assistant")
     default_ref_candidate = ROOT_DIR / "voice" / "sample_voice.wav"

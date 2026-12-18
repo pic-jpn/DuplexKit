@@ -19,7 +19,7 @@ The native C/C++ KV control layer is maintained in a separate repository: **[`du
   - **Step 1 — Setup Screen**: Configure speaker, reference voice WAV, persona prompt, AEC, and volume (persisted in `localStorage`).
   - **Step 2 — Full-Width Demo Studio**: Synchronized 20ms-resolution scrolling waveforms for User (top, cyan) and AI (bottom, indigo / emerald for backchannels) with live Double-Talk bands, Barge-in markers, and real-time streaming text.
 - **Model-Agnostic Adapter Layer**: Powered by [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp) (Layer 1) + `kv_profiles.py` (Layer 2), transparently supporting both causal streaming audio encoders (Mode 1, e.g., Gemma 4) and non-causal encoders (Mode 2, re-encode fallback).
-- **Low-Latency Zero-Shot TTS**: Integrates with [`speech.cpp`](https://github.com/ggml-org/speech.cpp) (Irodori-TTS v5 + `w384-48k`) for ~30–110ms first-clause audio synthesis.
+- **Low-Latency Zero-Shot TTS**: Integrates with [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) ([Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`) for ~30–110ms first-clause audio synthesis.
 - **Shared-Model Multi-Agent Mode**: Supports running two autonomous full-duplex AI agents on a **single** loaded GPU model via `n_seq_max=4` (`scripts/record_ai_to_ai_demo.py`).
 
 ---
@@ -51,7 +51,7 @@ flowchart TB
     R2 <-->|"HTTP /v1/audio/speech (:7860)"| N2
 ```
 
-For deeper design documentation, see [Architecture.md](Architecture.md) and [Design.md](Design.md).
+For deeper design documentation, see [Architecture.md](Architecture.md).
 
 ---
 
@@ -69,7 +69,7 @@ For deeper design documentation, see [Architecture.md](Architecture.md) and [Des
    - `%LOCALAPPDATA%\DuplexKit\models\` — Recommended weights:
      - `gemma-4-E4B-it-Q8_0.gguf` (~7.7 GB, recommended for 16 GB VRAM)
      - `mmproj-gemma-4-E4B-it-BF16.gguf` (~946 MB)
-   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — `speech.exe` (`irodori-tts-v5-pdd2` + `w384-48k`)
+   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) `speech.exe` ([`irodori-tts-v5-pdd2`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) + `w384-48k`)
 
 3. **Provide Your Own Reference Voice WAV (Important)**
    - **No reference voice audio is bundled in this repository** to avoid voice rights and licensing issues.
@@ -125,6 +125,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -Mock
 
 - **[duplex.cpp](https://github.com/pic-jpn/duplex.cpp)** — Native C/C++ Streaming KV shim
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — GGUF inference engine & `mtmd` multimodal audio encoder
-- **[speech.cpp](https://github.com/ggml-org/speech.cpp)** — Fast native TTS server (Irodori-TTS v5)
+- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — Fast native TTS server (runs Irodori-TTS v5)
+- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)** — Japanese zero-shot TTS model (including [`dena-ai/Irodori-TTS-v5-Small-PDD-2step`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step))
 - **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — Pioneering end-to-end full-duplex spoken dialogue model
 - **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — Real-time turn-taking prediction research

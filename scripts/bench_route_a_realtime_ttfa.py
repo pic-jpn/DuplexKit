@@ -67,7 +67,7 @@ def wait_http_ok(url: str, timeout_sec: float = 120.0) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tts-backend", choices=["speech_cpp", "local_miotts", "http"], default="speech_cpp")
+    parser.add_argument("--tts-backend", choices=["speech_cpp", "http"], default="speech_cpp")
     parser.add_argument("--out-dir", type=str, default="eval_outputs/route_a_speech_cpp_bench")
     args = parser.parse_args()
 

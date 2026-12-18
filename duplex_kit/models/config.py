@@ -134,8 +134,8 @@ class DuplexKitConfig:
     native_audio_complex_turn_thinking_min_sec: float = 0.0  # >0 の場合、この秒数以上の長発話でも選択的<think>を有効化 (0=通常雑談はオフ)
     native_audio_thinking_budget_tokens: int = 96  # 選択的<think>時の思考トークン上限目安
 
-    # 5. ゼロショット声帯モジュール (speech.cpp / Irodori-TTS / MioTTS / 任意WAVクローン / フィラープリウォームキャッシュ)
-    tts_backend: Literal["speech_cpp", "wsl_irodori", "http", "formant_mock", "local_miotts"] = "speech_cpp"
+    # 5. ゼロショット声帯モジュール (speech.cpp / Irodori-TTS / 任意WAVクローン / フィラープリウォームキャッシュ)
+    tts_backend: Literal["speech_cpp", "wsl_irodori", "http", "formant_mock"] = "speech_cpp"
     tts_endpoint_url: str = "http://127.0.0.1:7860/tts"
     speech_cpp_port: int = 7860
     speech_cpp_endpoint_url: str = "http://127.0.0.1:7860/v1/audio/speech"
@@ -147,14 +147,6 @@ class DuplexKitConfig:
     irodori_checkpoint: str = "dena-ai/Irodori-TTS-v5-Small-PDD-2step"
     first_clause_irodori_steps: int = 2  # Irodori-TTS v5 PDD 2-step (Guidance蒸留済み・2 forward pass)
     irodori_steps: int = 2  # Irodori-TTS v5 PDD 2-step (全文2-step統一)
-    miotts_model_dir: str = ""
-    miocodec_model_dir: str = ""
-    miotts_chunk_tokens: int = 8
-    miotts_lookahead_tokens: int = 4
-    miotts_context_tokens: int = 16
-    miotts_temperature: float = 0.8
-    miotts_top_p: float = 1.0
-    miotts_repetition_penalty: float = 1.0
     default_speaker_id: str = "spk_bright_assistant"
     prewarm_phrases_on_start: bool = True
     filler_phrases: List[str] = field(
@@ -174,12 +166,7 @@ class DuplexKitConfig:
             "enable_system1_turn_gate": False,
             "enable_kana_reading_assist": True,
             "enable_llm_kv_prefill": True,
-            "tts_backend": "local_miotts",
-            "miotts_chunk_tokens": 8,
-            "miotts_lookahead_tokens": 3,
-            "miotts_temperature": 0.75,
-            "miotts_top_p": 0.95,
-            "miotts_repetition_penalty": 1.0,
+            "tts_backend": "speech_cpp",
             "first_clause_min_comma_len": 6,
             "vap_bc_threshold": 0.45,
             "llm_backend": "llama_cpp",

@@ -1496,14 +1496,10 @@ class NativeAudioDuplexEngine:
         collected_text = initial_prefix
         clause_idx = 0
         try:
-            clause_stream = (
-                self._coalesce_post_first_clauses(
-                    clause_iter,
-                    max_batch_chars=self.clause_batch_chars,
-                    split_on_sentence_end=(self.config.tts_backend == "speech_cpp"),
-                )
-                if self.config.tts_backend != "local_miotts"
-                else clause_iter
+            clause_stream = self._coalesce_post_first_clauses(
+                clause_iter,
+                max_batch_chars=self.clause_batch_chars,
+                split_on_sentence_end=(self.config.tts_backend == "speech_cpp"),
             )
             for ev in clause_stream:
                 with session.state_lock:
@@ -1842,14 +1838,10 @@ class NativeAudioDuplexEngine:
                     )
 
                 clause_idx = 0
-                clause_stream = (
-                    self._coalesce_post_first_clauses(
-                        ev_iter,
-                        max_batch_chars=self.clause_batch_chars,
-                        split_on_sentence_end=(self.config.tts_backend == "speech_cpp"),
-                    )
-                    if self.config.tts_backend != "local_miotts"
-                    else ev_iter
+                clause_stream = self._coalesce_post_first_clauses(
+                    ev_iter,
+                    max_batch_chars=self.clause_batch_chars,
+                    split_on_sentence_end=(self.config.tts_backend == "speech_cpp"),
                 )
                 for ev in clause_stream:
                     with draft.lock:

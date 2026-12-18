@@ -1107,10 +1107,6 @@ def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
     """設定に応じたゼロショット声帯バックエンドを生成するファクトリ関数."""
     if config.tts_backend == "formant_mock":
         return ProceduralFormantTTSBackend(sample_rate=config.sample_rate)
-    if config.tts_backend == "local_miotts":
-        from duplex_kit.tts.miotts_backend import MioTTSZeroShotTTSBackend
-
-        return MioTTSZeroShotTTSBackend(config=config)
     if config.tts_backend == "speech_cpp":
         return SpeechCppZeroShotTTSBackend(
             endpoint_url=config.speech_cpp_endpoint_url,
