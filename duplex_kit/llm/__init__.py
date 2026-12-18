@@ -1,0 +1,51 @@
+from .backends import (
+    BaseLLMBackend,
+    ClauseStreamParser,
+    HuggingFaceLLMBackend,
+    LLMStreamEvent,
+    OpenAICompatibleLLMBackend,
+    RuleBasedMockLLMBackend,
+    SpeechStyleDirective,
+    build_duplex_system_prompt,
+    create_llm_backend,
+)
+from .kv_driver import (
+    BaseKVDriver,
+    CShimKVDriver,
+    DirectCtypesKVDriver,
+    KVModelCapabilities,
+    create_kv_driver,
+    find_c_shim_library,
+)
+from .kv_profiles import (
+    BUILTIN_PROFILES,
+    KVCalibrationConfig,
+    ModelKVProfile,
+    ThoughtStreamFilter,
+    detect_profile_name,
+    resolve_model_profile,
+)
+
+__all__ = [
+    "BUILTIN_PROFILES",
+    "BaseKVDriver",
+    "BaseLLMBackend",
+    "CShimKVDriver",
+    "ClauseStreamParser",
+    "DirectCtypesKVDriver",
+    "HuggingFaceLLMBackend",
+    "KVCalibrationConfig",
+    "KVModelCapabilities",
+    "LLMStreamEvent",
+    "ModelKVProfile",
+    "OpenAICompatibleLLMBackend",
+    "RuleBasedMockLLMBackend",
+    "SpeechStyleDirective",
+    "ThoughtStreamFilter",
+    "build_duplex_system_prompt",
+    "create_kv_driver",
+    "create_llm_backend",
+    "detect_profile_name",
+    "find_c_shim_library",
+    "resolve_model_profile",
+]

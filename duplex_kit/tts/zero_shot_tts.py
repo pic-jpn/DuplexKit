@@ -1,0 +1,1126 @@
+import base64
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+import hashlib
+import http.client
+import json
+import math
+from pathlib import Path
+import re
+import socket
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Deque, Iterator, Optional, Sequence, Tuple, Union
+
+import torch
+
+from ..audio.streaming_ear import AudioNormalizer
+from ..llm.backends import SpeechStyleDirective
+from ..models.config import DuplexKitConfig
+
+
+@dataclass
+class SpeakerProfile:
+    """
+    ゼロショット音声クローン用の話者プロファイル.
+    - プリセット話者 (`spk_bright_assistant`, `spk_polite_butler` 等)
+    - 任意の外部参照音声WAVファイル (`ref_wav_path`)
+    - 任意のインメモリ参照音声テンソル (`ref_waveform`)
+    のすべてを統一的に扱い、文節チャンク間で一貫した話者シードを保持する.
+    """
+
+    speaker_id: str = "spk_bright_assistant"
+    ref_wav_path: Optional[str] = None
+    ref_wav_base64: Optional[str] = None
+    seed: int = 3203
+    _ref_digest: str = ""
+
+    @staticmethod
+    def _resolve_cross_os_file(raw_path: Union[str, Path], wsl_distro: str = "Ubuntu") -> Optional[Path]:
+        """Windows (`D:\\...`) と WSL (`/mnt/d/...` / `/home/...`) を跨いで実在ファイルを解決する."""
+        p = Path(raw_path)
+        if p.is_file():
+            return p
+        s = str(raw_path)
+        if len(s) >= 3 and s[1] == ":" and s[2] in ("\\", "/"):
+            drv = s[0].lower()
+            rest = s[3:].replace("\\", "/")
+            cand = Path(f"/mnt/{drv}/{rest}")
+            if cand.is_file():
+                return cand
+        if s.startswith("/"):
+            cand = Path(f"\\\\wsl.localhost\\{wsl_distro}" + s.replace("/", "\\"))
+            if cand.is_file():
+                return cand
+        return None
+
+    @classmethod
+    def from_reference(
+        cls,
+        speaker_id: str = "spk_bright_assistant",
+        ref_wav_path: Optional[Union[str, Path]] = None,
+        ref_waveform: Optional[torch.Tensor] = None,
+        sample_rate: int = 24000,
+        seed: Optional[int] = None,
+    ) -> "SpeakerProfile":
+        b64_str: Optional[str] = None
+        wsl_path_str: Optional[str] = None
+        ref_digest = ""
+
+        if ref_waveform is not None and ref_waveform.numel() > 0:
+            wav_bytes = AudioNormalizer.encode_wav_bytes(ref_waveform, sample_rate=sample_rate)
+            b64_str = base64.b64encode(wav_bytes).decode("ascii")
+            ref_digest = hashlib.sha256(wav_bytes).hexdigest()[:12]
+            speaker_id = f"custom_wav_{ref_digest[:8]}"
+            if seed is None:
+                seed = int(ref_digest[:8], 16) % 100000
+        elif ref_wav_path is not None:
+            resolved = cls._resolve_cross_os_file(ref_wav_path)
+            if resolved is not None:
+                raw_bytes = resolved.read_bytes()
+                b64_str = base64.b64encode(raw_bytes).decode("ascii")
+                ref_digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
+                speaker_id = resolved.stem or f"custom_file_{ref_digest[:8]}"
+                if seed is None:
+                    seed = int(ref_digest[:8], 16) % 100000
+            else:
+                wsl_path_str = str(ref_wav_path)
+
+        if seed is None:
+            preset_seeds = {
+                "spk_bright_assistant": 3203,
+                "spk_polite_butler": 1002,
+                "spk_energetic_tutor": 1303,
+                "spk_calm_operator": 1004,
+            }
+            if speaker_id in preset_seeds:
+                seed = preset_seeds[speaker_id]
+            else:
+                seed = int(hashlib.md5(speaker_id.encode("utf-8")).hexdigest()[:8], 16) % 100000
+
+        return cls(
+            speaker_id=speaker_id,
+            ref_wav_path=wsl_path_str,
+            ref_wav_base64=b64_str,
+            seed=int(seed),
+            _ref_digest=ref_digest,
+        )
+
+    @property
+    def cache_key(self) -> str:
+        if self.ref_wav_base64:
+            digest = self._ref_digest or hashlib.sha256(self.ref_wav_base64.encode("ascii")).hexdigest()[:12]
+            return f"{self.speaker_id}:{digest}:{self.seed}"
+        return f"{self.speaker_id}:{self.ref_wav_path or ''}:{self.seed}"
+
+
+class BaseZeroShotTTSBackend:
+    """テキスト・話者プロファイル・パラ言語スタイルから 24kHz 波形 (1, 1, L) を合成する基底クラス."""
+
+    def __init__(self, sample_rate: int = 24000, max_cache_entries: int = 128):
+        self.sample_rate = sample_rate
+        self.normalizer = AudioNormalizer(target_sr=sample_rate, target_rms=0.075)
+        self._max_cache_entries = max(16, int(max_cache_entries))
+        self._cache_lock = threading.Lock()
+        self._clip_cache: "OrderedDict[Tuple[str, str, str, float, int], torch.Tensor]" = OrderedDict()
+
+    def _cache_get(self, key: Tuple[str, str, str, float, int]) -> Optional[torch.Tensor]:
+        with self._cache_lock:
+            wav = self._clip_cache.get(key)
+            if wav is not None:
+                self._clip_cache.move_to_end(key)
+            return wav
+
+    def _cache_put(self, key: Tuple[str, str, str, float, int], wav: torch.Tensor) -> None:
+        with self._cache_lock:
+            self._clip_cache[key] = wav
+            self._clip_cache.move_to_end(key)
+            while len(self._clip_cache) > self._max_cache_entries:
+                self._clip_cache.popitem(last=False)
+
+    def synthesize_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def stream_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+        cancel_fn: Optional[Any] = None,
+    ) -> Iterator[Tuple[torch.Tensor, bool]]:
+        del cancel_fn
+        wav = self.synthesize_clause(
+            text=text,
+            speaker=speaker,
+            style=style,
+            num_steps=num_steps,
+            use_cache=use_cache,
+            background=background,
+            seed_offset=seed_offset,
+        )
+        yield wav, True
+
+    def prewarm_phrases(
+        self,
+        speaker: SpeakerProfile,
+        phrases: Sequence[Union[str, Tuple[str, float]]],
+    ) -> None:
+        for item in phrases:
+            if isinstance(item, tuple):
+                clean = str(item[0]).strip()
+                d_scale = float(item[1])
+                style = SpeechStyleDirective(duration_scale=d_scale)
+            else:
+                clean = str(item).strip()
+                style = SpeechStyleDirective()
+            if clean:
+                _ = self.synthesize_clause(clean, speaker=speaker, style=style)
+
+
+class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
+    """
+    Irodori-TTS (`/tts`) 等のゼロショット音声合成サーバーを呼び出すバックエンド.
+    - 任意の参照音声 (`ref_wav_base64` / `ref_wav_path`) またはプリセット `speaker_id` に対応
+    - 双方向パラ言語ブリッジからの `duration_scale` (話速) および `gain` (声量) を適用
+    """
+
+    def __init__(
+        self,
+        endpoint_url: str = "http://127.0.0.1:7860/tts",
+        sample_rate: int = 24000,
+        default_steps: int = 24,
+        timeout_sec: float = 45.0,
+    ):
+        super().__init__(sample_rate=sample_rate)
+        self.endpoint_url = endpoint_url
+        self.default_steps = default_steps
+        self.timeout_sec = timeout_sec
+        self._parsed_url = urllib.parse.urlsplit(endpoint_url)
+        self._http_lock = threading.Lock()
+        self._http_conn: Optional[http.client.HTTPConnection] = None
+        self._bg_http_lock = threading.Lock()
+        self._bg_http_conn: Optional[http.client.HTTPConnection] = None
+
+    def _post_tts_json(self, body_bytes: bytes, background: bool = False) -> bytes:
+        parsed = self._parsed_url
+        if parsed.scheme != "http" or not parsed.hostname:
+            req = urllib.request.Request(
+                self.endpoint_url,
+                data=body_bytes,
+                headers={"Content-Type": "application/json", "Accept": "audio/wav"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                return resp.read()
+
+        path = parsed.path or "/tts"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        host = parsed.hostname
+        port = parsed.port or 80
+
+        lock = self._bg_http_lock if background else self._http_lock
+        conn_attr = "_bg_http_conn" if background else "_http_conn"
+        eff_timeout = min(self.timeout_sec, 6.0) if background else self.timeout_sec
+
+        with lock:
+            last_exc: Optional[Exception] = None
+            for _ in range(2):
+                try:
+                    conn: Optional[http.client.HTTPConnection] = getattr(self, conn_attr)
+                    if conn is None:
+                        conn = http.client.HTTPConnection(host, port, timeout=eff_timeout)
+                        setattr(self, conn_attr, conn)
+                    conn.request(
+                        "POST",
+                        path,
+                        body=body_bytes,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "audio/wav",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                    resp = conn.getresponse()
+                    wav_bytes = resp.read()
+                    if resp.status >= 400:
+                        raise RuntimeError(f"TTS HTTP {resp.status}: {wav_bytes[:200]!r}")
+                    return wav_bytes
+                except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                    last_exc = exc
+                    try:
+                        conn = getattr(self, conn_attr)
+                        if conn is not None:
+                            conn.close()
+                    except Exception:
+                        pass
+                    setattr(self, conn_attr, None)
+            assert last_exc is not None
+            raise last_exc
+
+    def synthesize_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+    ) -> torch.Tensor:
+        clean_text = text.strip()
+        # Irodori-TTS は「！/!」で極端にテンション・ピッチが跳ね上がるため、TTS 入力時のみ「。」へ正規化する
+        clean_text = re.sub(r"[！!]+", "。", clean_text)
+        clean_text = re.sub(r"[、,]{2,}", "、", clean_text)
+        clean_text = re.sub(r"。{2,}", "。", clean_text)
+        clean_text = clean_text.strip()
+        if not clean_text:
+            return torch.zeros(1, 1, int(0.08 * self.sample_rate))
+
+        st = style or SpeechStyleDirective()
+        eff_steps = int(num_steps or self.default_steps)
+        eff_seed = int(speaker.seed) + int(seed_offset)
+        allow_cache = bool(use_cache and seed_offset == 0)
+        cache_k = (speaker.cache_key, clean_text, st.style, round(st.duration_scale, 2), eff_steps)
+        if allow_cache:
+            cached_wav = self._cache_get(cache_k)
+            if cached_wav is not None:
+                if st.gain != 1.0:
+                    return torch.clamp(cached_wav * float(st.gain), -0.98, 0.98)
+                return cached_wav.clone()
+
+        payload_dict = {
+            "text": clean_text,
+            "speaker_id": speaker.speaker_id,
+            "sample_rate": self.sample_rate,
+            "seed": eff_seed,
+            "duration_scale": st.duration_scale,
+            "num_steps": eff_steps,
+            "style": st.style,
+            "cfg_scale_text": st.cfg_scale_text,
+            "cfg_scale_speaker": st.cfg_scale_speaker,
+        }
+        if speaker.ref_wav_path:
+            payload_dict["ref_wav_path"] = speaker.ref_wav_path
+        elif speaker.ref_wav_base64:
+            payload_dict["ref_wav_base64"] = speaker.ref_wav_base64
+
+        body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        wav_bytes = self._post_tts_json(body_bytes, background=background)
+
+        base_wav_24k = self.normalizer.normalize_waveform(self.normalizer.decode_wav_bytes(wav_bytes))
+        base_wav_24k = self._clean_tts_tail_noise(base_wav_24k, sample_rate=self.sample_rate)
+        if allow_cache:
+            self._cache_put(cache_k, base_wav_24k)
+        if st.gain != 1.0:
+            return torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98)
+        return base_wav_24k.clone()
+
+    @staticmethod
+    def _clean_tts_tail_noise(wav_3d: torch.Tensor, sample_rate: int = 24000) -> torch.Tensor:
+        """
+        MeanFlow / Diffusion TTS の末尾に発生しやすい微小ノイズや、
+        発話終了後の無音ギャップの後にポツンと現れる孤立ノイズ（ブツッ／ザッ）を除去し、
+        15ms の滑らかなコサインフェードアウトで閉じる.
+        """
+        wav = wav_3d.detach().cpu().float().view(-1)
+        if wav.numel() < int(0.25 * sample_rate):
+            return wav_3d
+
+        frame = max(1, int(0.010 * sample_rate))  # 10ms
+        n_frames = wav.numel() // frame
+        if n_frames < 20:
+            return wav_3d
+
+        framed = wav[: n_frames * frame].view(n_frames, frame)
+        rms = torch.sqrt(torch.mean(framed * framed, dim=1) + 1e-12)
+        peak_rms = float(rms.max().item())
+        if peak_rms < 0.015:
+            return wav_3d
+
+        # 発話本体の基準閾値 (低レベルな末尾ザラつきノイズを除去)
+        speech_thr = max(0.006, peak_rms * 0.08)
+        active = rms >= speech_thr
+        if not bool(active.any().item()):
+            return wav_3d
+
+        # 末尾側の「無音ギャップ (>= 140ms) の後に孤立した短いノイズ (< 240ms) かつ弱め」を検出して除去
+        last_idx = int(torch.nonzero(active, as_tuple=False)[-1].item())
+        # 末尾から最大3回、孤立した末尾グリッチ／無音後の幻覚音声を剥がす
+        for _ in range(3):
+            # last_idx から前に戻って、この末尾塊の開始位置を探す
+            seg_start = last_idx
+            while seg_start > 0 and bool(active[seg_start - 1].item()):
+                seg_start -= 1
+            seg_len = last_idx - seg_start + 1
+            if seg_start == 0:
+                break
+            # その直前の無音ギャップ長を測る
+            gap_end = seg_start - 1
+            gap_start = gap_end
+            while gap_start > 0 and not bool(active[gap_start - 1].item()):
+                gap_start -= 1
+            gap_len = gap_end - gap_start + 1
+            seg_peak = float(rms[seg_start : last_idx + 1].max().item())
+            # (A) 140ms以上の無音後に 240ms未満かつ弱い音だけが出ている末尾グリッチ
+            # (B) 450ms以上の完全無音（gap_start >= 60 = 前に0.6秒以上の本編発話あり）の後に現れる末尾幻覚音声
+            is_small_glitch = gap_len >= 14 and seg_len <= 24 and seg_peak < peak_rms * 0.35 and gap_start > 0
+            is_post_silence_hallucination = gap_len >= 45 and gap_start >= 60 and seg_len <= 140
+            if is_small_glitch or is_post_silence_hallucination:
+                last_idx = gap_start - 1
+                while last_idx > 0 and not bool(active[last_idx].item()):
+                    last_idx -= 1
+            else:
+                break
+
+        # 自然な語尾余韻 40ms を残してカットし、末尾 15ms をコサインフェードアウト
+        end_sample = min(wav.numel(), (last_idx + 1) * frame + int(0.040 * sample_rate))
+        if end_sample < int(0.18 * sample_rate):
+            return wav_3d
+        out = wav[:end_sample].clone()
+        fade_len = min(int(0.015 * sample_rate), out.numel() // 4)
+        if fade_len > 1:
+            out[-fade_len:] *= torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=fade_len))
+        return out.view(1, 1, -1)
+
+
+class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
+    """
+    Windows ネイティブ Vulkan `speech.cpp` (`speech serve irodori-tts-v5-pdd2 --codec-decoder w384-48k`)
+    の OpenAI 互換 `/v1/audio/speech` エンドポイントを呼び出す超低遅延ゼロショット TTS バックエンド.
+    """
+
+    _STYLE_TO_INSTRUCTIONS = {
+        "natural": None,
+        "cheerful": "明るく親しみやすい自然な会話調",
+        "gentle": "優しく穏やかで落ち着いた口調",
+        "calm": "落ち着いて丁寧な口調",
+        "apologetic": "申し訳なさそうに丁寧で控えめな口調",
+        "empathetic": "共感的で温かく寄り添う口調",
+    }
+
+    _PRESET_VOICE_CAPTIONS = {
+        "spk_bright_assistant": "明るく親しみやすい若い女性の声、はっきりした標準語",
+        "spk_polite_butler": "落ち着いて品のある丁寧な男性の声、穏やかな標準語",
+        "spk_energetic_tutor": "元気でハキハキした若い女性の声、親しみやすい口調",
+        "spk_calm_operator": "穏やかで安心感のある落ち着いた女性の声、丁寧な標準語",
+    }
+
+    def __init__(
+        self,
+        endpoint_url: str = "http://127.0.0.1:7860/v1/audio/speech",
+        default_voice: str = "sample_voice",
+        sample_rate: int = 24000,
+        timeout_sec: float = 30.0,
+    ):
+        super().__init__(
+            endpoint_url=endpoint_url,
+            sample_rate=sample_rate,
+            default_steps=2,
+            timeout_sec=timeout_sec,
+        )
+        self.default_voice = default_voice
+        self._active_ref_digest: str = ""
+        self._voice_switch_lock = threading.Lock()
+
+    @staticmethod
+    def _to_windows_path(raw_path: str) -> str:
+        s = str(raw_path)
+        if s.startswith("/mnt/") and len(s) >= 7 and s[6] == "/":
+            drv = s[5].upper()
+            rest = s[7:].replace("/", "\\")
+            return f"{drv}:\\{rest}"
+        return s
+
+    def register_reference_wav(self, wav_path: str, voice_name: Optional[str] = None) -> str:
+        """
+        Encode a custom reference WAV via manage_win_speech_cpp.ps1 and restart speech.cpp
+        (~1.6s) with the new voice registered. Skips restart if the same WAV digest is already active.
+        """
+        p = SpeakerProfile._resolve_cross_os_file(wav_path)
+        if p is None or not p.is_file():
+            raise FileNotFoundError(f"Reference WAV not found: {wav_path}")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+        vname = voice_name or f"custom_{digest[:8]}"
+        with self._voice_switch_lock:
+            if self._active_ref_digest == digest and self.default_voice == vname:
+                return vname
+            win_wav = self._to_windows_path(str(p))
+            mgr_script = Path(__file__).resolve().parents[2] / "scripts" / "manage_win_speech_cpp.ps1"
+            win_script = self._to_windows_path(str(mgr_script))
+            port = self._parsed_url.port or 7860
+            ps_exe = "powershell" if Path("C:/Windows").exists() else "powershell.exe"
+            cmd = [
+                ps_exe,
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                win_script,
+                "-Action",
+                "restart",
+                "-Port",
+                str(port),
+                "-RefWav",
+                win_wav,
+                "-VoiceName",
+                vname,
+            ]
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"speech.cpp voice reload failed (exit={proc.returncode})")
+            self.default_voice = vname
+            self._active_ref_digest = digest
+            # Close stale keep-alive sockets after server restart
+            with self._http_lock:
+                if self._http_conn is not None:
+                    try:
+                        self._http_conn.close()
+                    except Exception:
+                        pass
+                    self._http_conn = None
+            with self._bg_http_lock:
+                if self._bg_http_conn is not None:
+                    try:
+                        self._bg_http_conn.close()
+                    except Exception:
+                        pass
+                    self._bg_http_conn = None
+            return vname
+
+    def synthesize_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+    ) -> torch.Tensor:
+        del num_steps
+        clean_text = text.strip()
+        clean_text = re.sub(r"[！!]+", "。", clean_text)
+        clean_text = re.sub(r"[、,]{2,}", "、", clean_text)
+        clean_text = re.sub(r"。{2,}", "。", clean_text)
+        clean_text = clean_text.strip()
+        if not clean_text:
+            return torch.zeros(1, 1, int(0.08 * self.sample_rate))
+
+        st = style or SpeechStyleDirective()
+        eff_seed = int(speaker.seed) + int(seed_offset)
+        allow_cache = bool(use_cache and seed_offset == 0)
+        has_ref = bool(speaker.ref_wav_base64 or speaker.ref_wav_path)
+        voice_caption = None if has_ref else self._PRESET_VOICE_CAPTIONS.get(speaker.speaker_id)
+        eff_voice = "none" if voice_caption else self.default_voice
+
+        cache_k = (f"{speaker.cache_key}:{eff_voice}", clean_text, st.style, round(st.duration_scale, 2), 2)
+        if allow_cache:
+            cached_wav = self._cache_get(cache_k)
+            if cached_wav is not None:
+                if st.gain != 1.0:
+                    return torch.clamp(cached_wav * float(st.gain), -0.98, 0.98)
+                return cached_wav.clone()
+
+        payload_dict: dict[str, Any] = {
+            "input": clean_text,
+            "voice": eff_voice,
+            "response_format": "wav",
+            "seed": eff_seed,
+        }
+        if voice_caption:
+            payload_dict["voice_caption"] = voice_caption
+        speed = round(1.0 / max(0.5, float(st.duration_scale)), 3)
+        if abs(speed - 1.0) >= 0.01:
+            payload_dict["speed"] = max(0.5, min(2.0, speed))
+        instr = self._STYLE_TO_INSTRUCTIONS.get(st.style.strip().lower())
+        if instr:
+            payload_dict["instructions"] = instr
+
+        body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        wav_bytes = self._post_tts_json(body_bytes, background=background)
+
+        base_wav_24k = self.normalizer.normalize_waveform(self.normalizer.decode_wav_bytes(wav_bytes))
+        base_wav_24k = self._clean_tts_tail_noise(base_wav_24k, sample_rate=self.sample_rate)
+        if allow_cache:
+            self._cache_put(cache_k, base_wav_24k)
+        if st.gain != 1.0:
+            return torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98)
+        return base_wav_24k.clone()
+
+
+class WSLIrodoriZeroShotTTSBackend(HTTPZeroShotTTSBackend):
+    """
+    WSL2 (Ubuntu: `/home/ayame/Irodori-TTS`) 上の `universal_moshi_tts_server.py` を
+    自動ヘルスチェック＆起動して連携するゼロショットTTSバックエンド.
+    """
+
+    def __init__(self, config: DuplexKitConfig, auto_start_server: bool = True):
+        endpoint = f"http://127.0.0.1:{config.irodori_port}/tts"
+        super().__init__(
+            endpoint_url=endpoint,
+            sample_rate=config.sample_rate,
+            default_steps=config.irodori_steps,
+        )
+        self.config = config
+        self.base_url = f"http://127.0.0.1:{config.irodori_port}"
+        if auto_start_server:
+            self.ensure_server_ready()
+
+    def is_ready(self) -> bool:
+        try:
+            req = urllib.request.Request(f"{self.base_url}/api/v1/ready", method="GET")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def ensure_server_ready(self, max_wait_sec: float = 180.0) -> None:
+        if self.is_ready():
+            return
+        start_cmd = (
+            f"nohup env IRODORI_PORT={self.config.irodori_port} "
+            f"IRODORI_CHECKPOINT='{self.config.irodori_checkpoint}' "
+            f"IRODORI_NUM_STEPS={self.config.irodori_steps} "
+            f"bash '{self.config.wsl_irodori_dir}/start_universal_moshi_tts.sh' "
+            f">/tmp/universal_moshi_irodori.log 2>&1 &"
+        )
+        if Path("/proc/version").exists():
+            subprocess.run(["bash", "-c", start_cmd], check=False)
+        else:
+            subprocess.run(
+                ["wsl", "-d", self.config.wsl_distro, "-u", self.config.wsl_user, "bash", "-c", start_cmd],
+                check=False,
+            )
+
+        t0 = time.time()
+        while time.time() - t0 < max_wait_sec:
+            if self.is_ready():
+                return
+            time.sleep(1.0)
+        raise RuntimeError(
+            f"WSLIrodoriZeroShotTTSBackend failed to start within {max_wait_sec}s on {self.base_url}"
+        )
+
+
+class ProceduralFormantTTSBackend(BaseZeroShotTTSBackend):
+    """外部サーバー不要のオフライン単体テスト (`--mock`) 用フォルマントシンセサイザ."""
+
+    def synthesize_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+    ) -> torch.Tensor:
+        st = style or SpeechStyleDirective()
+        clean = text.strip()
+        num_chars = max(1, len(clean))
+        dur_sec = max(0.32, num_chars * 0.11 * st.duration_scale)
+        n_samples = int(round(dur_sec * self.sample_rate))
+        t = torch.linspace(0.0, dur_sec, steps=n_samples)
+        base_f0 = 220.0 if "butler" not in speaker.speaker_id else 130.0
+        sig = (
+            0.55 * torch.sin(2.0 * math.pi * base_f0 * t)
+            + 0.25 * torch.sin(2.0 * math.pi * (base_f0 * 2.0) * t)
+            + 0.12 * torch.sin(2.0 * math.pi * (base_f0 * 3.0) * t)
+        )
+        env = torch.ones_like(sig)
+        fade = min(480, n_samples // 4)
+        if fade > 0:
+            env[:fade] = torch.linspace(0.0, 1.0, steps=fade)
+            env[-fade:] = torch.linspace(1.0, 0.0, steps=fade)
+        wav = (sig * env * 0.18 * st.gain).view(1, 1, -1)
+        return wav
+
+
+@dataclass
+class QueuedAudioFrame:
+    """80ms (1920 samples) の再生予約フレームと、そのフレームで発声されるテキスト断片."""
+
+    pcm_1d: torch.Tensor  # (1920,)
+    text_piece: str = ""
+    is_backchannel: bool = False
+    is_filler: bool = False
+    clause_id: int = 0
+
+
+class StreamingVocalCordBuffer:
+    """
+    文節チャンク波形を受け取り、以下の全二重声帯機能を提供する 80ms フレームストリーマ:
+    1. 文節チャンク境界での 10ms ハニングクロスフェード結合 (クリックノイズ防止)
+    2. 各 80ms フレームと発声文字位置の厳密な対応付け (`spoken_text_so_far`)
+    3. ユーザー割り込み (Barge-in) 時の 5ms コサインフェードアウト即時停止 ＋ 未再生テキスト破棄
+    """
+
+    def __init__(self, config: DuplexKitConfig):
+        self.config = config
+        self.samples_per_frame = config.samples_per_frame  # 1920
+        self.crossfade_samples = int(round(config.crossfade_ms * 0.001 * config.sample_rate))  # 240
+        self._lock = threading.RLock()
+        self._silent_frame = torch.zeros(1, 1, self.samples_per_frame, dtype=torch.float32)
+        self._cf_fade_out = (
+            torch.linspace(1.0, 0.0, steps=self.crossfade_samples) if self.crossfade_samples > 0 else torch.empty(0)
+        )
+        self._cf_fade_in = (
+            torch.linspace(0.0, 1.0, steps=self.crossfade_samples) if self.crossfade_samples > 0 else torch.empty(0)
+        )
+        barge_fade_len = min(120, self.samples_per_frame)  # 5ms fade-out
+        self._barge_fade_curve = torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=barge_fade_len))
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.frame_queue: Deque[QueuedAudioFrame] = deque()
+            self.tail_overlap: Optional[torch.Tensor] = None
+            self._stream_residual: torch.Tensor = torch.empty(0, dtype=torch.float32)
+            self.spoken_assistant_text: str = ""
+            self.last_interrupted_text: Optional[str] = None
+            self._backchannel_ducked: bool = False
+            self._provisional_duck_target: float = 1.0
+            self._provisional_duck_current: float = 1.0
+            self._next_clause_id: int = 1
+            self._hold_active: bool = False
+            self._hold_just_entered: bool = False
+            self._hold_just_resumed: bool = False
+
+    def start_new_assistant_turn(self) -> None:
+        """新しいAI発話ターン開始時に発声済みテキストカウンタ・クロスフェード残余・相槌残余をクリアする."""
+        with self._lock:
+            if self.frame_queue and all(f.is_backchannel for f in self.frame_queue):
+                self.frame_queue.clear()
+            self.tail_overlap = None
+            self._stream_residual = torch.empty(0, dtype=torch.float32)
+            self.spoken_assistant_text = ""
+            self.last_interrupted_text = None
+            self._provisional_duck_target = 1.0
+            self._provisional_duck_current = 1.0
+            self._hold_active = False
+            self._hold_just_entered = False
+            self._hold_just_resumed = False
+
+    def set_hold(self, active: bool) -> None:
+        """非破壊一時停止 (HOLD): キューを破棄せず再生を一時停止/再開する."""
+        with self._lock:
+            new_state = bool(active)
+            if new_state == self._hold_active:
+                return
+            self._hold_active = new_state
+            if new_state:
+                self._hold_just_entered = True
+                self._hold_just_resumed = False
+            else:
+                self._hold_just_resumed = True
+                self._hold_just_entered = False
+
+    @property
+    def is_held(self) -> bool:
+        with self._lock:
+            return self._hold_active
+
+    def get_current_and_remaining_text(self) -> Tuple[str, str]:
+        """
+        現在再生中の文節が終わるまでに確定するテキスト (committed_text) と、
+        それ以降に予約されている未再生テキスト (remaining_text) を返す.
+        """
+        with self._lock:
+            cur_cid = None
+            for f in self.frame_queue:
+                if not f.is_backchannel:
+                    cur_cid = f.clause_id
+                    break
+            if cur_cid is None:
+                return self.spoken_assistant_text, ""
+            cur_tail = []
+            rem_tail = []
+            for f in self.frame_queue:
+                if f.is_backchannel:
+                    continue
+                if f.clause_id == cur_cid:
+                    cur_tail.append(f.text_piece)
+                else:
+                    rem_tail.append(f.text_piece)
+            return self.spoken_assistant_text + "".join(cur_tail), "".join(rem_tail)
+
+    def truncate_after_current_clause(self) -> Tuple[str, int]:
+        """
+        インフライト・ステアリング (STEER) または文節末譲り (YIELD_AT_CLAUSE) 用:
+        現在再生中の文節の残りフレームだけをそのまま保持し、後続文節の予約フレームをすべて破棄する.
+        Returns: (committed_text_after_current_clause, remaining_frames_in_current_clause)
+        """
+        with self._lock:
+            cur_cid = None
+            for f in self.frame_queue:
+                if not f.is_backchannel:
+                    cur_cid = f.clause_id
+                    break
+            if cur_cid is None:
+                self.tail_overlap = None
+                self._stream_residual = torch.empty(0, dtype=torch.float32)
+                return self.spoken_assistant_text, 0
+
+            kept: List[QueuedAudioFrame] = [
+                f for f in self.frame_queue if (not f.is_backchannel and f.clause_id == cur_cid)
+            ]
+            self.frame_queue = deque(kept)
+            self.tail_overlap = None
+            self._stream_residual = torch.empty(0, dtype=torch.float32)
+            self._hold_active = False
+            self._hold_just_entered = False
+            self._hold_just_resumed = False
+            committed = self.spoken_assistant_text + "".join(f.text_piece for f in kept)
+            return committed, len(kept)
+
+    def set_provisional_duck(self, active: bool, duck_gain: float = 0.35) -> None:
+        """2段階Barge-inの仮ダッキング状態を切り替える (フレーム破壊せず滑らかに減衰/復帰)."""
+        with self._lock:
+            self._provisional_duck_target = min(max(0.15, float(duck_gain)), 0.90) if active else 1.0
+
+    @property
+    def is_speaking(self) -> bool:
+        with self._lock:
+            return len(self.frame_queue) > 0
+
+    @property
+    def is_speaking_turn(self) -> bool:
+        """相槌以外の本編AI応答を発声中かどうかを返す (相槌再生中はユーザー発話継続をBarge-inと誤認しない)."""
+        with self._lock:
+            return any(not f.is_backchannel for f in self.frame_queue)
+
+    @property
+    def is_playing_backchannel_only(self) -> bool:
+        """現在キューに相槌フレームのみが残っているかを返す."""
+        with self._lock:
+            return len(self.frame_queue) > 0 and all(f.is_backchannel for f in self.frame_queue)
+
+    def _trim_backchannel_edges(self, wav: torch.Tensor) -> torch.Tensor:
+        """相槌・短い共感クリップ前後の無音余白を詰め、最大尺上限内に安全に収める."""
+        if wav.numel() == 0:
+            return wav
+        abs_w = wav.abs()
+        peak = float(abs_w.max().item())
+        thr = max(0.010, peak * 0.06)
+        nz = torch.nonzero(abs_w >= thr, as_tuple=False).view(-1)
+        if nz.numel() == 0:
+            return wav
+        pad = int(0.020 * self.config.sample_rate)
+        s = max(0, int(nz[0].item()) - pad)
+        e = min(wav.numel(), int(nz[-1].item()) + pad)
+        trimmed = wav[s:e]
+        max_sec = float(getattr(self.config, "backchannel_max_duration_sec", 1.25))
+        max_samples = int(round(max(0.4, max_sec) * self.config.sample_rate))
+        if trimmed.numel() > max_samples:
+            trimmed = trimmed[:max_samples].clone()
+            tail_fade = min(960, trimmed.numel() // 4)  # 40ms smooth tail fade
+            if tail_fade > 1:
+                trimmed[-tail_fade:] *= torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=tail_fade))
+        fade = min(96, trimmed.numel() // 4)
+        if fade > 1:
+            trimmed = trimmed.clone()
+            trimmed[:fade] *= torch.linspace(0.0, 1.0, steps=fade)
+            trimmed[-fade:] *= torch.linspace(1.0, 0.0, steps=fade)
+        return trimmed
+
+    def soft_duck_backchannel(
+        self,
+        duck_gain: float = 0.74,
+    ) -> None:
+        """
+        ユーザーが発話を継続・再開した際、再生中の相槌・短い共感フレーズを途中で切らず、
+        80msかけて穏やかに音量を下げたまま語尾まで自然に言い切るソフトダッキングを行う.
+        """
+        with self._lock:
+            if self._backchannel_ducked:
+                return
+            if not (len(self.frame_queue) > 0 and all(f.is_backchannel for f in self.frame_queue)):
+                return
+            self._backchannel_ducked = True
+            eff_gain = min(max(0.45, float(duck_gain)), 0.92)
+            frames = list(self.frame_queue)
+            self.frame_queue.clear()
+
+            # 先頭フレーム全体 (80ms) で 1.0 -> eff_gain へ極めて滑らかに減衰させ、残りは途中破棄せず言い切る
+            ramp_len = frames[0].pcm_1d.numel()
+            head_pcm = frames[0].pcm_1d.clone()
+            if ramp_len > 1:
+                head_pcm *= torch.linspace(1.0, eff_gain, steps=ramp_len)
+            else:
+                head_pcm *= eff_gain
+            frames[0] = QueuedAudioFrame(
+                pcm_1d=head_pcm,
+                text_piece=frames[0].text_piece,
+                is_backchannel=True,
+                is_filler=False,
+            )
+            for i in range(1, len(frames)):
+                frames[i] = QueuedAudioFrame(
+                    pcm_1d=frames[i].pcm_1d * eff_gain,
+                    text_piece=frames[i].text_piece,
+                    is_backchannel=True,
+                    is_filler=False,
+                )
+            self.frame_queue.extend(frames)
+
+    def enqueue_clause_waveform(
+        self,
+        waveform_24k: torch.Tensor,
+        text: str,
+        pause_after_sec: float = 0.12,
+        is_backchannel: bool = False,
+        is_filler: bool = False,
+        seam_already_crossfaded: bool = False,
+    ) -> None:
+        wav = waveform_24k.detach().cpu().float().view(-1)
+        if is_backchannel:
+            if wav.numel() == 0:
+                return
+            wav = self._trim_backchannel_edges(wav)
+            if wav.numel() == 0:
+                return
+            pause_after_sec = 0.0
+
+        pause_samples = int(round(max(0.0, pause_after_sec) * self.config.sample_rate))
+
+        with self._lock:
+            if wav.numel() == 0 and (
+                is_backchannel
+                or (
+                    self._stream_residual.numel() == 0
+                    and (self.tail_overlap is None or self.tail_overlap.numel() == 0)
+                    and pause_samples == 0
+                )
+            ):
+                return
+
+            if is_backchannel:
+                self._backchannel_ducked = False
+
+            blended_head = False
+            # ポーズなし連続チャンクの直後のみ tail_overlap を滑らかにクロスフェード結合する
+            # (ただし Lookahead OLA 等で既に継ぎ目がクロスフェード済みの場合はスキップ)
+            if (
+                not is_backchannel
+                and not seam_already_crossfaded
+                and self.tail_overlap is not None
+                and self.tail_overlap.numel() > 0
+            ):
+                if wav.numel() >= self.tail_overlap.numel():
+                    cf = self.tail_overlap.numel()
+                    if cf == self.crossfade_samples:
+                        fade_out, fade_in = self._cf_fade_out, self._cf_fade_in
+                    else:
+                        fade_out = torch.linspace(1.0, 0.0, steps=cf)
+                        fade_in = torch.linspace(0.0, 1.0, steps=cf)
+                    blended = self.tail_overlap * fade_out + wav[:cf] * fade_in
+                    wav = torch.cat([blended, wav[cf:]], dim=0)
+                    self.tail_overlap = None
+                    blended_head = True
+                elif wav.numel() == 0:
+                    wav = self.tail_overlap.clone()
+                    self.tail_overlap = None
+                    blended_head = True
+
+            if not is_backchannel:
+                if seam_already_crossfaded and pause_samples == 0:
+                    # Lookahead OLA 済みストリーム中間チャンク: サンプル重複や位相差・途中フェード低下を防ぐためそのまま連結
+                    self.tail_overlap = None
+                elif pause_samples == 0 and wav.numel() > self.crossfade_samples * 2:
+                    # ポーズゼロで次チャンクと直結する場合のみ末尾を次チャンク用クロスフェードに保持
+                    self.tail_overlap = wav[-self.crossfade_samples :].clone()
+                    wav = wav[: -self.crossfade_samples]
+                else:
+                    # ポーズを挟む場合は波形端を 5ms 微小フェードしてクリックノイズと無音跨ぎ混入を防止
+                    self.tail_overlap = None
+                    edge = min(120, wav.numel() // 4)
+                    if edge > 1:
+                        wav = wav.clone()
+                        if not blended_head and not seam_already_crossfaded and self._stream_residual.numel() == 0:
+                            wav[:edge] *= torch.linspace(0.0, 1.0, steps=edge)
+                        wav[-edge:] *= torch.linspace(1.0, 0.0, steps=edge)
+
+                if self._stream_residual.numel() > 0:
+                    wav = torch.cat([self._stream_residual, wav], dim=0)
+                    self._stream_residual = torch.empty(0, dtype=torch.float32)
+
+            if not is_backchannel and pause_samples == 0:
+                # ストリーミング中間チャンクはゼロパディングせず 1920 サンプル境界で端数を次チャンクへ繰越す
+                n_full = wav.numel() // self.samples_per_frame
+                rem_samples = wav.numel() - (n_full * self.samples_per_frame)
+                if rem_samples > 0:
+                    self._stream_residual = wav[n_full * self.samples_per_frame :].clone()
+                    wav = wav[: n_full * self.samples_per_frame]
+                if wav.numel() == 0:
+                    return
+                num_frames = n_full
+                frames_2d = wav.view(num_frames, self.samples_per_frame)
+            else:
+                # 文末ポーズおよび 80ms フレーム境界パディングの付加
+                rem = (wav.numel() + pause_samples) % self.samples_per_frame
+                pad = (self.samples_per_frame - rem) if rem != 0 else 0
+                total_tail_zeros = pause_samples + pad
+                if total_tail_zeros > 0:
+                    wav = torch.cat([wav, torch.zeros(total_tail_zeros, dtype=torch.float32)], dim=0)
+                else:
+                    wav = wav.contiguous()
+
+                num_frames = max(1, wav.numel() // self.samples_per_frame)
+                frames_2d = wav.view(num_frames, self.samples_per_frame)
+
+            # 文字を各発声フレームへ比例配分して紐付け (Barge-in時に何文字目まで発声したかを正確に記録)
+            clean_t = text.strip()
+            speech_frames = max(1, num_frames - (pause_samples // self.samples_per_frame))
+            char_per_frame = [""] * num_frames
+            if clean_t:
+                n_chars = len(clean_t)
+                for c_idx, ch in enumerate(clean_t):
+                    f_idx = min(speech_frames - 1, (c_idx * speech_frames) // n_chars)
+                    char_per_frame[f_idx] += ch
+
+            clause_id = 0
+            if not is_backchannel:
+                clause_id = self._next_clause_id
+                self._next_clause_id += 1
+            for i in range(num_frames):
+                self.frame_queue.append(
+                    QueuedAudioFrame(
+                        pcm_1d=frames_2d[i],
+                        text_piece=char_per_frame[i],
+                        is_backchannel=is_backchannel,
+                        is_filler=is_filler,
+                        clause_id=clause_id,
+                    )
+                )
+
+    def pop_next_frame(self) -> Tuple[torch.Tensor, str, bool, bool]:
+        """
+        80msの次フレーム波形 `(1, 1, 1920)`、そのフレームで発声された文字断片、無音フラグ、相槌フラグを返す.
+        """
+        with self._lock:
+            if not self.frame_queue:
+                self._provisional_duck_target = 1.0
+                self._provisional_duck_current = 1.0
+                self._hold_active = False
+                self._hold_just_entered = False
+                self._hold_just_resumed = False
+                return self._silent_frame, "", True, False
+
+            if self._hold_active:
+                if self._hold_just_entered:
+                    self._hold_just_entered = False
+                    head = self.frame_queue[0]
+                    pcm = head.pcm_1d.clone() * self._provisional_duck_current
+                    fade_len = min(self._barge_fade_curve.numel(), pcm.numel())
+                    pcm[:fade_len] *= self._barge_fade_curve[:fade_len]
+                    pcm[fade_len:] = 0.0
+                    return pcm.view(1, 1, self.samples_per_frame), "", False, head.is_backchannel
+                return self._silent_frame, "", True, False
+
+            item = self.frame_queue.popleft()
+            if item.text_piece and not item.is_backchannel:
+                self.spoken_assistant_text += item.text_piece
+            out_piece = "" if item.is_backchannel else item.text_piece
+
+            pcm = item.pcm_1d
+            if self._hold_just_resumed:
+                self._hold_just_resumed = False
+                pcm = pcm.clone()
+                fade_len = min(240, pcm.numel())
+                pcm[:fade_len] *= torch.linspace(0.0, 1.0, steps=fade_len)
+            if not item.is_backchannel and (
+                abs(self._provisional_duck_current - 1.0) > 1e-3
+                or abs(self._provisional_duck_target - 1.0) > 1e-3
+            ):
+                pcm = pcm.clone()
+                if abs(self._provisional_duck_current - self._provisional_duck_target) > 1e-3:
+                    ramp_len = min(480, pcm.numel())  # 20ms smooth ramp
+                    pcm[:ramp_len] *= torch.linspace(
+                        self._provisional_duck_current, self._provisional_duck_target, steps=ramp_len
+                    )
+                    pcm[ramp_len:] *= self._provisional_duck_target
+                    self._provisional_duck_current = self._provisional_duck_target
+                else:
+                    pcm *= self._provisional_duck_current
+
+        rms = float(torch.sqrt(torch.mean(pcm * pcm)).item())
+        is_muted = rms < 1e-4
+        return pcm.view(1, 1, self.samples_per_frame), out_piece, is_muted, item.is_backchannel
+
+    def interrupt_barge_in(self) -> Tuple[torch.Tensor, str]:
+        """
+        ユーザーの割り込み (Barge-in) 検知時に呼び出され、
+        1. 現在再生途中のフレームがあれば先頭 5ms (120サンプル) で滑らかにコサインフェードアウトした1フレームを返し、
+        2. 未再生の予約フレームキューをすべて即時破棄し、
+        3. 実際に口に出し終えた時点までのテキスト (`spoken_assistant_text`) を返す.
+        """
+        with self._lock:
+            fade_frame = self._silent_frame
+            if self.frame_queue:
+                head = self.frame_queue.popleft()
+                pcm = head.pcm_1d.clone() * self._provisional_duck_current
+                fade_len = min(self._barge_fade_curve.numel(), pcm.numel())
+                pcm[:fade_len] *= self._barge_fade_curve[:fade_len]
+                pcm[fade_len:] = 0.0
+                fade_frame = pcm.view(1, 1, self.samples_per_frame)
+
+            self.frame_queue.clear()
+            self.tail_overlap = None
+            self._stream_residual = torch.empty(0, dtype=torch.float32)
+            self._provisional_duck_target = 1.0
+            self._provisional_duck_current = 1.0
+            self._hold_active = False
+            self._hold_just_entered = False
+            self._hold_just_resumed = False
+            self.last_interrupted_text = self.spoken_assistant_text
+            return fade_frame, self.spoken_assistant_text
+
+
+def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
+    """設定に応じたゼロショット声帯バックエンドを生成するファクトリ関数."""
+    if config.tts_backend == "formant_mock":
+        return ProceduralFormantTTSBackend(sample_rate=config.sample_rate)
+    if config.tts_backend == "local_miotts":
+        from duplex_kit.tts.miotts_backend import MioTTSZeroShotTTSBackend
+
+        return MioTTSZeroShotTTSBackend(config=config)
+    if config.tts_backend == "speech_cpp":
+        return SpeechCppZeroShotTTSBackend(
+            endpoint_url=config.speech_cpp_endpoint_url,
+            default_voice=config.speech_cpp_voice,
+            sample_rate=config.sample_rate,
+        )
+    if config.tts_backend == "http":
+        return HTTPZeroShotTTSBackend(
+            endpoint_url=config.tts_endpoint_url,
+            sample_rate=config.sample_rate,
+            default_steps=config.irodori_steps,
+        )
+    return WSLIrodoriZeroShotTTSBackend(config=config, auto_start_server=True)

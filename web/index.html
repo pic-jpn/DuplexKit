@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DuplexKit — Full-Duplex Voice Studio</title>
+  <link rel="stylesheet" href="/static/style.css?v=4" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Global Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="brandDot"></div>
+        <div>
+          <h1>DuplexKit</h1>
+          <p class="subtitle">Full-Duplex Dual-Track Voice Console (24kHz / 80ms)</p>
+        </div>
+      </div>
+
+      <div class="step-indicator">
+        <span class="step-chip active" id="stepChipSetup">1. セットアップ</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip" id="stepChipDemo">2. 全二重デモ</span>
+      </div>
+
+      <div class="header-badges">
+        <span class="badge" id="backendBadge">LLM: - / TTS: -</span>
+        <span class="badge badge-status" id="connStatus">未接続</span>
+      </div>
+    </header>
+
+    <!-- =================================================================== -->
+    <!-- VIEW 1: SETUP SCREEN                                                -->
+    <!-- =================================================================== -->
+    <main id="setupView" class="setup-view">
+      <div class="setup-container">
+        <div class="setup-intro">
+          <h2>対話セッションのセットアップ</h2>
+          <p class="muted-lead">
+            話者・参照音声・ペルソナを設定して保存すると、全幅のリアルタイム全二重デモ画面へ進みます。
+          </p>
+        </div>
+
+        <div class="setup-grid">
+          <section class="card">
+            <h3>話者・ゼロショット音声クローン</h3>
+            <label class="field">
+              <span>プリセット話者</span>
+              <select id="speakerSelect"></select>
+            </label>
+
+            <label class="field">
+              <span>参照音声 WAV (任意・ゼロショットクローン)</span>
+              <div class="file-row">
+                <input type="file" id="refWavInput" accept=".wav,audio/wav" />
+                <button id="btnClearRef" class="btn btn-small btn-outline" type="button">解除</button>
+              </div>
+              <small id="refWavStatus" class="muted">未設定（プリセット話者を使用）</small>
+            </label>
+          </section>
+
+          <section class="card">
+            <h3>オーディオ設定</h3>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkBrowserAec" checked />
+              <span>ブラウザ側エコーキャンセル (getUserMedia AEC)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkServerAec" />
+              <span>サーバー側 NLMS エコーキャンセル (ブラウザAEC無効時向け)</span>
+            </label>
+            <label class="field" style="margin-top: 12px;">
+              <span>AI 出力音量: <strong id="volValue">100%</strong></span>
+              <input type="range" id="volumeSlider" min="0" max="150" value="100" />
+            </label>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-header">
+            <h3>ペルソナ / システム指示</h3>
+            <span class="saved-hint" id="savedHint"></span>
+          </div>
+          <label class="field">
+            <textarea id="personaInput" rows="5" placeholder="AI のキャラクター・口調・応答スタイルを入力してください"></textarea>
+          </label>
+        </section>
+
+        <div class="setup-actions">
+          <button id="btnSaveOnly" class="btn btn-secondary" type="button">設定を保存</button>
+          <button id="btnEnterDemo" class="btn btn-primary btn-lg" type="button">設定を保存してデモ画面へ進む →</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- =================================================================== -->
+    <!-- VIEW 2: FULL-WIDTH FULL-DUPLEX DEMO SCREEN                          -->
+    <!-- =================================================================== -->
+    <main id="demoView" class="demo-view hidden">
+      <!-- Demo Action Toolbar -->
+      <section class="card demo-toolbar">
+        <div class="toolbar-left">
+          <button id="btnBackSetup" class="btn btn-outline btn-small" type="button">← 設定に戻る</button>
+          <div class="active-profile-chip" id="activeProfileSummary">話者: -</div>
+        </div>
+
+        <div class="toolbar-controls">
+          <button id="btnToggle" class="btn btn-primary">通話開始 (マイク接続)</button>
+          <button id="btnMute" class="btn btn-secondary" disabled>マイクミュート: OFF</button>
+          <button id="btnReset" class="btn btn-outline" disabled>セッションリセット</button>
+        </div>
+      </section>
+
+      <!-- Full-Width Dual-Track Stage -->
+      <section class="duplex-stage">
+        <!-- TOP TRACK: USER / MIC INPUT -->
+        <section class="card track-card track-user">
+          <div class="track-header">
+            <div class="track-title">
+              <span class="track-dot track-dot-user" id="userActiveDot"></span>
+              <span class="track-label">USER · MIC INPUT</span>
+              <span class="track-state-tag" id="userStateTag">待機中</span>
+            </div>
+            <div class="track-metrics mono">
+              <span>RMS <strong id="micRmsText">0.000</strong></span>
+            </div>
+          </div>
+
+          <div class="wave-wrap">
+            <canvas id="userWaveCanvas" class="wave-canvas"></canvas>
+            <span class="wave-legend mono">LIVE INPUT · 24kHz</span>
+          </div>
+
+          <div class="track-text-area track-text-user" id="userTextArea">
+            <div class="track-placeholder" id="userPlaceholder">
+              「通話開始」を押してマイクに向かって話しかけてみてください（音声ストリーム直接入力時は波形がリアルタイム表示されます）。
+            </div>
+          </div>
+        </section>
+
+        <!-- CENTER FULL-DUPLEX SYNC BAR -->
+        <div class="card duplex-sync-bar">
+          <div class="indicators-row">
+            <span class="pill" id="pillAiSpeaking">AI 発話中</span>
+            <span class="pill" id="pillBackchannel">相槌 (Backchannel)</span>
+            <span class="pill" id="pillBargeIn">割り込み (Barge-in)</span>
+            <span class="pill" id="pillDoubleTalk">Double-Talk</span>
+            <span class="pill" id="pillTool">ツール実行</span>
+          </div>
+
+          <div class="sync-right">
+            <div class="telemetry-strip mono">
+              <span>Frame <strong id="statFrame">0</strong></span>
+              <span>Step <strong id="statStepMs">-</strong>ms</span>
+              <span>Buf <strong id="statBufMs">0</strong>ms</span>
+              <span>TTFA <strong id="statTtfa">-</strong></span>
+            </div>
+            <button id="btnClearStage" class="btn btn-small btn-outline" type="button">表示クリア</button>
+          </div>
+        </div>
+
+        <!-- BOTTOM TRACK: AI / VOICE OUTPUT -->
+        <section class="card track-card track-ai">
+          <div class="track-header">
+            <div class="track-title">
+              <span class="track-dot track-dot-ai" id="aiActiveDot"></span>
+              <span class="track-label">AI · VOICE OUTPUT</span>
+              <span class="track-state-tag" id="aiStateTag">待機中</span>
+            </div>
+            <div class="track-metrics mono">
+              <span class="legend-chip"><i class="swatch swatch-ai"></i>応答</span>
+              <span class="legend-chip"><i class="swatch swatch-bc"></i>相槌</span>
+              <span>RMS <strong id="aiRmsText">0.000</strong></span>
+            </div>
+          </div>
+
+          <div class="wave-wrap">
+            <canvas id="aiWaveCanvas" class="wave-canvas"></canvas>
+            <span class="wave-legend mono">LIVE OUTPUT · 24kHz</span>
+          </div>
+
+          <div class="track-text-area track-text-ai" id="aiTextArea">
+            <div class="track-placeholder" id="aiPlaceholder">
+              AI のリアルタイム応答テキストと相槌がここに表示されます。
+            </div>
+          </div>
+        </section>
+
+        <!-- Debug Event Log -->
+        <details class="card event-log-card">
+          <summary>イベントログ (デバッグ用)</summary>
+          <pre id="eventLog" class="event-log mono"></pre>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
+</body>
+</html>

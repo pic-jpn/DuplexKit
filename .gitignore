@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv-*/
+*.egg-info/
+dist/
+build/
+
+# Audio, Video & Voice assets (users supply their own reference voice WAVs)
+voice/
+eval_outputs/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.mp4
+*.webm
+
+# Models & Native binaries
+*.gguf
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.obj
+*.pdb
+
+# Logs & Temp
+*.log
+.cache/
+.pytest_cache/
+
+# IDE / OS
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
