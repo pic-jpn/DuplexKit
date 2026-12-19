@@ -301,6 +301,7 @@ class FullDuplexWebServer:
                         or step_res.backchannel_text
                         or step_res.user_backchannel_text
                         or step_res.recognized_user_text
+                        or getattr(step_res, "user_asr_partial", None)
                         or step_res.dispatched_tool_call
                         or new_latency is not None
                         or is_dt
@@ -325,6 +326,7 @@ class FullDuplexWebServer:
                             "user_backchannel_text": step_res.user_backchannel_text,
                             "double_talk": bool(is_dt),
                             "recognized_user_text": step_res.recognized_user_text,
+                            "user_asr_partial": getattr(step_res, "user_asr_partial", None),
                             "user_paralinguistics": (
                                 step_res.user_paralinguistics.to_prompt_tag()
                                 if step_res.user_paralinguistics

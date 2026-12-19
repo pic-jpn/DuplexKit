@@ -247,7 +247,57 @@
     }
   }
 
+  let currentUserLiveLine = null;
+
+  function updateUserLiveLine(text) {
+    removePlaceholder(userTextArea);
+    if (!currentUserLiveLine) {
+      const line = document.createElement("div");
+      line.className = "utterance-line utterance-user";
+
+      const meta = document.createElement("span");
+      meta.className = "utterance-meta";
+      const t = document.createElement("span");
+      t.className = "utterance-time mono";
+      t.textContent = timeNowStr();
+      meta.appendChild(t);
+
+      const tag = document.createElement("span");
+      tag.className = "utt-tag";
+      tag.textContent = "認識中…";
+      meta.appendChild(tag);
+
+      const body = document.createElement("span");
+      body.className = "utterance-body";
+      body.textContent = text;
+
+      line.appendChild(meta);
+      line.appendChild(body);
+      userTextArea.appendChild(line);
+      currentUserLiveLine = { line, tag, body };
+    } else {
+      currentUserLiveLine.body.textContent = text;
+    }
+    userTextArea.scrollTop = userTextArea.scrollHeight;
+  }
+
   function appendUserLine(text, tagText, paralinguistics) {
+    if (!tagText && currentUserLiveLine) {
+      currentUserLiveLine.body.textContent = text;
+      if (currentUserLiveLine.tag && currentUserLiveLine.tag.parentNode) {
+        currentUserLiveLine.tag.parentNode.removeChild(currentUserLiveLine.tag);
+      }
+      if (paralinguistics) {
+        const para = document.createElement("span");
+        para.className = "utterance-para mono";
+        para.textContent = `(${paralinguistics})`;
+        currentUserLiveLine.body.appendChild(para);
+      }
+      currentUserLiveLine = null;
+      currentAiLine = null;
+      userTextArea.scrollTop = userTextArea.scrollHeight;
+      return;
+    }
     removePlaceholder(userTextArea);
     currentAiLine = null;
 
@@ -881,6 +931,9 @@
       if (data.user_backchannel_text) {
         appendUserLine(data.user_backchannel_text, "聞き手相槌 (AI継続)", null);
         logEvent(`User Backchannel (AI continues): "${data.user_backchannel_text}"`);
+      }
+      if (data.user_asr_partial) {
+        updateUserLiveLine(data.user_asr_partial);
       }
       if (data.recognized_user_text) {
         appendUserLine(data.recognized_user_text, null, data.user_paralinguistics);

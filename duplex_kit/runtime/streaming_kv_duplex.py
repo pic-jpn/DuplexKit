@@ -413,6 +413,7 @@ class _StreamingKVState:
     turn_last_p_s: float = 0.0
     turn_last_p_i: float = 0.0
     turn_pause_bc_fired: bool = False
+    last_asr_text: str = ""
     turn_bc_texts: List[str] = field(default_factory=list)
     session_recent_bcs: List[str] = field(default_factory=list)
     delta_bw_ema: Optional[float] = None
@@ -501,7 +502,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         ref_rms = max(rms, float(getattr(session.vad, "primary_speaker_rms", 0.0) or 0.0))
         if ref_rms < 0.005:
             return 1.0
-        return min(self.mic_max_gain, max(1.0, self.mic_target_rms / ref_rms))
+        # In TEXT_ONLY + ASR mode, keep gain conservative to avoid chunk-boundary volume jumps
+        max_g = min(self.mic_max_gain, 1.8) if self.active_input_mode == "text_only" else self.mic_max_gain
+        return min(max_g, max(1.0, self.mic_target_rms / ref_rms))
 
     def _get_kv_state(self, session: NativeAudioSessionContext) -> _StreamingKVState:
         st = getattr(session, "_streaming_kv_state", None)
@@ -559,6 +562,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     st.turn_last_p_i = p_i
                     delta_bw = float(res.get("delta_bw", -6.0))
                     step_ms = float(res.get("step_ms", 0.0))
+                    asr_text = str(res.get("asr_text", "") or "").strip()
+                    if asr_text and asr_text != st.last_asr_text:
+                        st.last_asr_text = asr_text
+                        session.pending_events.put({"type": "asr_partial", "text": asr_text})
 
                     # Update EMA baseline for lB - lW spike detection
                     prev_ema = st.delta_bw_ema
@@ -583,15 +590,20 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     elif st.turn_silence_frames >= 8 and (p_s + p_b) >= 0.45 and p_s >= 0.03:
                         should_speak = True
 
+                    asr_log = f" asr={asr_text!r}" if asr_text else ""
                     print(
                         f"[StreamingKV] t={turn_age_frames*0.08:.2f}s rms={chunk_rms:.4f} (x{gain:.1f}) "
                         f"P(W)={p_w:.2f} P(B)={p_b:.2f} P(S)={p_s:.2f} P(I)={p_i:.2f} "
                         f"dBW={delta_bw:+.1f} sil={st.turn_silence_frames} -> "
-                        f"{'SPEAK' if should_speak else 'WAIT'} ({step_ms:.0f}ms)",
+                        f"{'SPEAK' if should_speak else 'WAIT'} ({step_ms:.0f}ms){asr_log}",
                         flush=True,
                     )
 
                     if should_speak:
+                        final_asr = st.last_asr_text
+                        st.last_asr_text = ""
+                        if final_asr:
+                            session.pending_events.put({"type": "asr_final", "text": final_asr})
                         recent_bc_copy = list(st.turn_bc_texts)
                         spec_ready = st.spec_first_clause
                         st.spec_first_clause = None
@@ -1189,17 +1201,29 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         barge_in_triggered = False
         bc_triggered = False
         bc_text = None
+        recognized_user_text: Optional[str] = None
+        user_asr_partial: Optional[str] = None
+        dispatched_tool_call: Optional[str] = None
         fade_frame_override: Optional[torch.Tensor] = None
         while True:
             try:
                 ev = session.pending_events.get_nowait()
-                if ev.get("type") == "barge_in":
+                etype = ev.get("type")
+                if etype == "barge_in":
                     barge_in_triggered = True
                     if ev.get("fade_frame") is not None:
                         fade_frame_override = ev["fade_frame"]
-                elif ev.get("type") == "backchannel":
+                elif etype == "backchannel":
                     bc_triggered = True
                     bc_text = ev.get("text")
+                elif etype == "asr_partial":
+                    user_asr_partial = str(ev.get("text") or "") or None
+                elif etype == "asr_final":
+                    recognized_user_text = str(ev.get("text") or "") or None
+                elif etype == "tool_call":
+                    tname = str(ev.get("name") or "")
+                    targs = ev.get("arguments")
+                    dispatched_tool_call = f"{tname}({json.dumps(targs, ensure_ascii=False)})" if targs else tname
             except Empty:
                 break
 
@@ -1315,6 +1339,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     st.turn_bc_texts.clear()
                     st.delta_bw_ema = None
                     if st.turn_voiced_frames >= 4 and st.turn_last_p_i < 0.75:
+                        final_asr = st.last_asr_text
+                        st.last_asr_text = ""
+                        if final_asr:
+                            session.pending_events.put({"type": "asr_final", "text": final_asr})
                         print(
                             f"[StreamingKV] safety-commit after 1.6s silence (voiced={st.turn_voiced_frames})",
                             flush=True,
@@ -1327,6 +1355,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             prefetched=spec_ready,
                         )
                     else:
+                        st.last_asr_text = ""
                         Thread(target=self.kv_client.turn_cancel, daemon=True).start()
 
         # Pop 80ms audio frame from vocal cord buffer (or return 5ms fade-out frame on YIELD)
@@ -1352,4 +1381,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             barge_in_triggered=barge_in_triggered,
             backchannel_triggered=bc_triggered,
             backchannel_text=bc_text,
+            recognized_user_text=recognized_user_text,
+            user_asr_partial=user_asr_partial,
+            dispatched_tool_call=dispatched_tool_call,
         )
