@@ -396,7 +396,9 @@ def resolve_model_profile(
 # Stateful Streaming Thought/Tag Filter (model-agnostic)
 # ---------------------------------------------------------------------------
 class ThoughtStreamFilter:
-    """Strips stray thought blocks, repeated tag echoes, and stops at closing quote."""
+    """Strips stray thought blocks, control tokens, repeated tag echoes, and stops at closing quote."""
+
+    _STOP_CONTROL_TOKENS = ("<|channel>", "<|turn>", "<turn|>", "<|im_end|>", "<|eot_id|>")
 
     def __init__(self, profile: ModelKVProfile, expected_tag: str = "S"):
         self.profile = profile
@@ -405,6 +407,9 @@ class ThoughtStreamFilter:
         self.emitted_any = False
         self.buf = ""
         self._tag_echo = f"{profile.probe_open_bracket}{expected_tag}{profile.probe_close_bracket}"
+        self._hold_prefixes = tuple(
+            m for m in (*profile.thought_open_markers, *self._STOP_CONTROL_TOKENS) if m
+        )
 
     def feed(self, piece: str) -> Tuple[str, bool]:
         """Returns (text_to_emit, should_stop)."""
@@ -413,13 +418,32 @@ class ThoughtStreamFilter:
             before_q = piece.split(q_close, 1)[0]
             if before_q and not self.in_thought:
                 self.buf += before_q
-                out = self._flush_buf()
+                out = self._flush_buf(final=True)
                 return out, True
             return "", True
 
         self.buf += piece
+
+        # If a stray turn/channel control token appears after we already started speaking,
+        # flush any clean text before it and stop immediately (prevents <|channel>thought loops).
+        for ctrl in self._STOP_CONTROL_TOKENS:
+            idx = self.buf.find(ctrl)
+            if idx != -1:
+                if self.emitted_any:
+                    before = self.buf[:idx]
+                    self.buf = before
+                    out = self._flush_buf(final=True) if (before and not self.in_thought) else ""
+                    return out, True
+                if ctrl == "<|channel>":
+                    self.in_thought = True
+
         for open_m in self.profile.thought_open_markers:
             if open_m and open_m in self.buf:
+                if self.emitted_any:
+                    before = self.buf.split(open_m, 1)[0]
+                    self.buf = before
+                    out = self._flush_buf(final=True) if before else ""
+                    return out, True
                 self.in_thought = True
         if not self.emitted_any and "を選択する" in self.buf:
             self.in_thought = True
@@ -437,9 +461,9 @@ class ThoughtStreamFilter:
             if close_m and close_m in self.buf:
                 self.buf = self.buf.replace(close_m, "")
 
-        return self._flush_buf(), False
+        return self._flush_buf(final=False), False
 
-    def _flush_buf(self) -> str:
+    def _flush_buf(self, final: bool = False) -> str:
         if not self.emitted_any:
             stripped = self.buf.lstrip(f" \n{self.profile.quote_open}")
             if stripped.startswith(self._tag_echo):
@@ -449,9 +473,26 @@ class ThoughtStreamFilter:
                 return ""
             self.buf = stripped
 
-        if self.buf:
-            out = self.buf
-            self.buf = ""
-            self.emitted_any = True
-            return out
-        return ""
+        if not self.buf:
+            return ""
+
+        if not final:
+            # Hold back any suffix that could be a split control/thought token (e.g. "<|", "<|channel>")
+            hold = 0
+            for marker in self._hold_prefixes:
+                max_k = min(len(self.buf), len(marker) - 1)
+                for k in range(max_k, hold, -1):
+                    if marker.startswith(self.buf[-k:]):
+                        hold = k
+                        break
+            if hold > 0:
+                safe = self.buf[:-hold]
+                self.buf = self.buf[-hold:]
+                if safe:
+                    self.emitted_any = True
+                return safe
+
+        out = self.buf
+        self.buf = ""
+        self.emitted_any = True
+        return out

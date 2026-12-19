@@ -177,6 +177,19 @@ def test_thought_stream_filter() -> None:
             break
     assert "".join(emitted) == "了解しました！", f"unexpected output: {emitted}"
 
+    # Verify split Gemma 4 <|channel>thought tokens after speech are blocked & stopped cleanly
+    c_g4 = KVModelCapabilities(16000, False, True, 256000, 2048, "gemma4", "Gemma-4-12B-It", "<|turn>user", "<__media__>", "mock")
+    p_g4 = resolve_model_profile(c_g4)
+    f2 = ThoughtStreamFilter(p_g4, expected_tag="S")
+    emitted2 = []
+    for piece in ["大阪は晴れです。", "<|channel>", "thought", "<|channel>", "thought"]:
+        out, stop = f2.feed(piece)
+        if out:
+            emitted2.append(out)
+        if stop:
+            break
+    assert "".join(emitted2) == "大阪は晴れです。", f"unexpected gemma4 leak: {emitted2}"
+
 
 def test_brain_streaming_and_reencode_modes() -> None:
     pcm_bytes = struct.pack("<3840f", *([0.05] * 3840))
