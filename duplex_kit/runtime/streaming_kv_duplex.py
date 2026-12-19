@@ -20,6 +20,7 @@ from queue import Empty, Queue
 import re
 import socket
 import struct
+import threading
 from threading import Lock, Thread
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -177,10 +178,17 @@ class StreamingKVBrainClient:
     def get_profile(self) -> Dict[str, Any]:
         return self.get_json("/v1/duplex/profile")
 
-    def reset(self, persona_prompt: str, step_ms: Optional[int] = None) -> Dict[str, Any]:
+    def reset(
+        self,
+        persona_prompt: str,
+        step_ms: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"persona_prompt": persona_prompt}
         if step_ms is not None:
             payload["step_ms"] = int(step_ms)
+        if tools is not None:
+            payload["tools"] = tools
         return self.post_json("/v1/duplex/reset", payload)
 
     def turn_push_probe(
@@ -247,6 +255,23 @@ class StreamingKVBrainClient:
             },
         )
 
+    def turn_tool_result_stream(
+        self,
+        tool_name: str,
+        result_json: str,
+        max_tokens: int = 160,
+        temperature: float = 0.35,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.post_sse(
+            "/v1/duplex/turn/tool_result_stream",
+            {
+                "tool_name": tool_name,
+                "result_json": result_json,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            },
+        )
+
     def overlap_begin(self, ai_spoken: str, ai_remaining: str) -> Dict[str, Any]:
         return self.post_json(
             "/v1/duplex/overlap/begin",
@@ -280,8 +305,13 @@ class InProcessKVBrainClient:
     def get_profile(self) -> Dict[str, Any]:
         return self.brain.get_profile_info()
 
-    def reset(self, persona_prompt: str, step_ms: Optional[int] = None) -> Dict[str, Any]:
-        return self.brain.reset_session(persona_prompt=persona_prompt, step_ms=step_ms)
+    def reset(
+        self,
+        persona_prompt: str,
+        step_ms: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return self.brain.reset_session(persona_prompt=persona_prompt, step_ms=step_ms, tools=tools)
 
     def turn_push_probe(
         self,
@@ -333,6 +363,20 @@ class InProcessKVBrainClient:
             recent_bc=recent_bc,
             prefill_text=prefill_text,
             prefill_is_complete=prefill_is_complete,
+        )
+
+    def turn_tool_result_stream(
+        self,
+        tool_name: str,
+        result_json: str,
+        max_tokens: int = 160,
+        temperature: float = 0.35,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.brain.turn_tool_result_stream(
+            tool_name=tool_name,
+            result_json=result_json,
+            max_tokens=max_tokens,
+            temperature=temperature,
         )
 
     def overlap_begin(self, ai_spoken: str, ai_remaining: str) -> Dict[str, Any]:
@@ -476,7 +520,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         setattr(session, "_streaming_kv_state", _StreamingKVState())
         if not self.is_mock:
             try:
-                res = self.kv_client.reset(persona_prompt=persona_prompt)
+                tool_schemas = self.tool_executor.get_tool_schemas() if self.tool_executor is not None else []
+                res = self.kv_client.reset(persona_prompt=persona_prompt, tools=tool_schemas)
                 self._apply_profile_calibration(res)
             except Exception as exc:
                 print(f"[StreamingKVDuplexEngine] warning: reset failed: {exc}")
@@ -796,6 +841,18 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         for parsed_ev in parser.feed(piece):
                             if parsed_ev.kind == "clause" and parsed_ev.text.strip():
                                 yield parsed_ev
+                    elif ev.get("event") == "tool_call":
+                        tname = str(ev.get("name", "")).strip()
+                        targs = ev.get("arguments") or {}
+                        if tname and self.tool_executor is not None and tname in self.tool_executor.tools:
+                            print(f"[StreamingKV] 🔧 TOOL_CALL -> {tname}({targs})", flush=True)
+                            self.tool_executor.dispatch(
+                                tool_name=tname,
+                                arguments=targs if isinstance(targs, dict) else {},
+                                result_queue=session.tool_result_queue,
+                                epoch=epoch,
+                            )
+                            session.pending_events.put({"type": "tool_call", "name": tname, "arguments": targs})
                     elif ev.get("event") == "done":
                         break
                 for parsed_ev in parser.finalize():
@@ -841,6 +898,76 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 print(f"[StreamingKV] speak_stream error: {exc}")
 
         th = Thread(target=_gen_worker, daemon=True)
+        session.active_gen_thread = th
+        th.start()
+
+    def _launch_kv_tool_followup(
+        self,
+        session: NativeAudioSessionContext,
+        tool_name: str,
+        tool_result: Any,
+        epoch: int,
+    ) -> None:
+        """Stream spoken report after an async tool completes, seamlessly queued behind any filler."""
+        result_json = json.dumps(tool_result, ensure_ascii=False)
+
+        def _followup_worker() -> None:
+            # Wait briefly if initial filler stream is still finishing so KV seq_id=0 stays clean
+            prev_th = session.active_gen_thread
+            if prev_th is not None and prev_th.is_alive() and prev_th is not threading.current_thread():
+                prev_th.join(timeout=3.0)
+
+            with session.state_lock:
+                if session.closed or session.generation_epoch != epoch:
+                    return
+                if not session.vocal_buffer.is_speaking_turn:
+                    session.vocal_buffer.start_new_assistant_turn()
+
+            parser = ClauseStreamParser(
+                first_clause_min_comma_len=self.config.first_clause_min_comma_len,
+                second_clause_min_comma_len=self.second_clause_min_comma_len,
+            )
+
+            def _event_iter() -> Iterator[LLMStreamEvent]:
+                for ev in self.kv_client.turn_tool_result_stream(
+                    tool_name=tool_name,
+                    result_json=result_json,
+                    max_tokens=160,
+                    temperature=self.config.llm_temperature,
+                ):
+                    with session.state_lock:
+                        if session.closed or session.generation_epoch != epoch:
+                            return
+                    if ev.get("event") == "token":
+                        piece = str(ev.get("text", ""))
+                        for parsed_ev in parser.feed(piece):
+                            if parsed_ev.kind == "clause" and parsed_ev.text.strip():
+                                yield parsed_ev
+                    elif ev.get("event") == "done":
+                        break
+                for parsed_ev in parser.finalize():
+                    if parsed_ev.kind == "clause" and parsed_ev.text.strip():
+                        yield parsed_ev
+
+            try:
+                for ev_out in self._coalesce_post_first_clauses(_event_iter()):
+                    if ev_out.kind != "clause" or not ev_out.text.strip():
+                        continue
+                    clause_text = ev_out.text.strip()
+                    with session.state_lock:
+                        if session.closed or session.generation_epoch != epoch:
+                            return
+                        session.current_planned_assistant_text += clause_text
+                    wav = self.tts_backend.synthesize_clause(clause_text, session.speaker_profile, style=ev_out.style)
+                    with session.state_lock:
+                        if session.closed or session.generation_epoch != epoch:
+                            return
+                    if wav is not None and wav.numel() > 0:
+                        session.vocal_buffer.enqueue_clause_waveform(wav, text=clause_text)
+            except Exception as exc:
+                print(f"[StreamingKV] tool_followup error: {exc}")
+
+        th = Thread(target=_followup_worker, daemon=True)
         session.active_gen_thread = th
         th.start()
 
@@ -1031,6 +1158,32 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
         ai_speaking = session.vocal_buffer.is_speaking_turn
         is_voiced, _rms = session.vad.step(f1d, ai_speaking=ai_speaking)
+
+        # Drain completed async tool results and stream spoken follow-up reports
+        while True:
+            try:
+                completed = session.tool_result_queue.get_nowait()
+            except Empty:
+                break
+            with session.state_lock:
+                cur_epoch = session.generation_epoch
+                is_closed = session.closed
+            if not is_closed and completed.epoch == cur_epoch:
+                print(
+                    f"[StreamingKV] ✅ TOOL_RESULT ({completed.tool_name}) -> {str(completed.result)[:140]}",
+                    flush=True,
+                )
+                if on_tool_complete is not None:
+                    try:
+                        on_tool_complete(completed.tool_name, completed.result)
+                    except Exception:
+                        pass
+                self._launch_kv_tool_followup(
+                    session=session,
+                    tool_name=completed.tool_name,
+                    tool_result=completed.result,
+                    epoch=cur_epoch,
+                )
 
         # Drain pending UI metadata events
         barge_in_triggered = False

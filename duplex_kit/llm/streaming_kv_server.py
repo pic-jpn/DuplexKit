@@ -23,6 +23,7 @@ import math
 import os
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
@@ -73,6 +74,146 @@ TURN_SYSTEM_TEMPLATE = """{persona_prompt}
 出力ルール:
 - [B] を選んだら直後に「」で囲んだ2〜5文字の短い相槌1語だけを出す（例: [B]「うん」 / [B]「なるほど」 / [B]「へえ！」）。
 - [S] を選んだら直後に「」で囲んだ、話し言葉として自然で簡潔な日本語の応答（1〜3文）だけを出力する（例: [S]「こんにちは！今日はどうされましたか？」）。思考過程や説明文は一切書かない。"""
+
+
+def _format_tools_prompt_section(tools: Optional[List[Dict[str, Any]]]) -> str:
+    if not tools:
+        return ""
+    lines = [
+        "",
+        "利用可能な外部ツール:",
+    ]
+    for t in tools:
+        name = str(t.get("name", "")).strip()
+        desc = str(t.get("description", "")).strip()
+        params = json.dumps(t.get("parameters", {}), ensure_ascii=False)
+        if name:
+            lines.append(f"- {name}: {desc} / 引数JSON: {params}")
+    lines.extend(
+        [
+            "",
+            "ツール呼び出しルール:",
+            "- ユーザーが天気予報などリアルタイム情報や外部ツールの実行を求めた場合のみ、[S]「...」の中で最初に短い一言（例: ちょっと調べてみますね！）を言った直後に `<tool_call>{\"name\": \"ツール名\", \"arguments\": {...}}</tool_call>` を出力する。",
+            "- 例: [S]「ちょっと調べてみますね！<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"location\": \"東京\"}}</tool_call>」",
+            "- 通常の雑談やツールが不要な質問では絶対に `<tool_call>` を出力しない。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class _ToolCallStreamInterceptor:
+    """
+    Separates spoken text from `<tool_call>{...}</tool_call>` inside a streaming response.
+    Text before `<tool_call>` is emitted immediately for zero-latency TTS;
+    once `</tool_call>` closes, emits a parsed tool_call dict.
+    """
+
+    _OPEN = "<tool_call>"
+    _CLOSE = "</tool_call>"
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_call: bool = False
+        self._call_buf: str = ""
+        self.parsed_calls: List[Dict[str, Any]] = []
+
+    def feed(self, text: str) -> Tuple[str, List[Dict[str, Any]]]:
+        if not text:
+            return "", []
+        emitted_parts: List[str] = []
+        new_calls: List[Dict[str, Any]] = []
+
+        if self._in_call:
+            self._call_buf += text
+        else:
+            self._buf += text
+
+        while True:
+            if not self._in_call:
+                idx = self._buf.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        emitted_parts.append(self._buf[:idx])
+                    self._call_buf = self._buf[idx + len(self._OPEN) :]
+                    self._buf = ""
+                    self._in_call = True
+                    continue
+                # Hold back any suffix that could be a partial "<tool_call>" prefix
+                hold = 0
+                max_k = min(len(self._buf), len(self._OPEN) - 1)
+                for k in range(max_k, 0, -1):
+                    if self._OPEN.startswith(self._buf[-k:]):
+                        hold = k
+                        break
+                if hold > 0:
+                    safe = self._buf[:-hold]
+                    if safe:
+                        emitted_parts.append(safe)
+                    self._buf = self._buf[-hold:]
+                else:
+                    if self._buf:
+                        emitted_parts.append(self._buf)
+                        self._buf = ""
+                break
+            else:
+                end_idx = self._call_buf.find(self._CLOSE)
+                if end_idx == -1:
+                    break
+                raw_json = self._call_buf[:end_idx].strip()
+                rest = self._call_buf[end_idx + len(self._CLOSE) :]
+                self._call_buf = ""
+                self._in_call = False
+                parsed = self._parse_tool_json(raw_json)
+                if parsed is not None:
+                    self.parsed_calls.append(parsed)
+                    new_calls.append(parsed)
+                if rest:
+                    self._buf += rest
+                    continue
+                break
+
+        return "".join(emitted_parts), new_calls
+
+    def flush(self) -> Tuple[str, List[Dict[str, Any]]]:
+        new_calls: List[Dict[str, Any]] = []
+        if self._in_call and self._call_buf.strip():
+            parsed = self._parse_tool_json(self._call_buf.strip())
+            if parsed is not None:
+                self.parsed_calls.append(parsed)
+                new_calls.append(parsed)
+            self._call_buf = ""
+            self._in_call = False
+        rem = self._buf
+        self._buf = ""
+        return rem, new_calls
+
+    @staticmethod
+    def _parse_tool_json(raw: str) -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        s = raw.strip()
+        # Extract outermost JSON object if extra characters surround it
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if m:
+            s = m.group(0)
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        name = str(obj.get("name", "")).strip()
+        args = obj.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        if not name:
+            return None
+        return {"name": name, "arguments": args}
 
 OVERLAP_SYSTEM_PROMPT = """あなたは全二重音声対話AIのオーバーラップ制御器です。
 AIが現在発話している最中に、ユーザーの音声がリアルタイムに少しずつ入ってきます。
@@ -333,6 +474,7 @@ class StreamingKVBrain:
 
         # Session state
         self.persona_prompt: str = "あなたは明るく親しみやすい日本語の音声対話AIです。"
+        self.tools_schema: List[Dict[str, Any]] = []
         # TEXT_ONLY + fast CPU ASR uses snappy streaming cadence (240ms) rather than heavy audio re-encode (480ms)
         self.step_ms: int = self.profile.effective_step_ms(self.support_stream or self.is_text_only)
         self.pos0_sys: int = 0
@@ -434,6 +576,7 @@ class StreamingKVBrain:
         self,
         persona_prompt: Optional[str] = None,
         step_ms: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         self._speak_abort_event.set()
         self._steer_abort_event.set()
@@ -442,6 +585,8 @@ class StreamingKVBrain:
             self._steer_abort_event.clear()
             if persona_prompt:
                 self.persona_prompt = persona_prompt
+            if tools is not None:
+                self.tools_schema = list(tools)
             self.step_ms = self.profile.effective_step_ms(
                 self.support_stream or self.is_text_only, requested_step_ms=step_ms
             )
@@ -457,9 +602,10 @@ class StreamingKVBrain:
                 self.driver.seq_rm(self._seq_main, 0, -1)
                 self.driver.seq_rm(self._seq_ovl, 0, -1)
 
-            sys0 = self.profile.format_system_turn(
-                TURN_SYSTEM_TEMPLATE.format(persona_prompt=self.persona_prompt)
+            sys0_text = TURN_SYSTEM_TEMPLATE.format(persona_prompt=self.persona_prompt) + _format_tools_prompt_section(
+                self.tools_schema
             )
+            sys0 = self.profile.format_system_turn(sys0_text)
             tok0 = self.driver.tokenize(
                 sys0, add_special=self.profile.add_bos_on_system, parse_special=True
             )
@@ -682,6 +828,8 @@ class StreamingKVBrain:
                     closed_quote = True
                     break
                 piece = self.driver.token_to_piece(tid)
+                if "<tool_call" in piece or "<" in piece and "<tool" in ("".join(pieces) + piece):
+                    break
                 if self.profile.quote_close and self.profile.quote_close in piece:
                     before_q = piece.split(self.profile.quote_close, 1)[0]
                     if before_q:
@@ -782,6 +930,113 @@ class StreamingKVBrain:
             next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
 
         filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        tc_interceptor = _ToolCallStreamInterceptor()
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+        tool_calls_emitted: List[Dict[str, Any]] = []
+        aborted = False
+
+        for _ in range(max_tokens):
+            if self._speak_abort_event.is_set():
+                aborted = True
+                break
+            tid = next_tid
+            if self.driver.is_eog(tid):
+                break
+            piece = self.driver.token_to_piece(tid)
+
+            with self._lock:
+                if self._speak_abort_event.is_set():
+                    aborted = True
+                    break
+                self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
+                next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+            out_text, should_stop = filt.feed(piece)
+            if out_text:
+                spoken_chunk, new_calls = tc_interceptor.feed(out_text)
+                if spoken_chunk:
+                    if first_tok_ms is None:
+                        first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    emitted_parts.append(spoken_chunk)
+                    yield {"event": "token", "text": spoken_chunk, "ttft_ms": first_tok_ms}
+                for tc in new_calls:
+                    tool_calls_emitted.append(tc)
+                    yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+                    should_stop = True
+            if should_stop:
+                break
+
+        rem_spoken, rem_calls = tc_interceptor.flush()
+        if rem_spoken and not aborted:
+            if first_tok_ms is None:
+                first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            emitted_parts.append(rem_spoken)
+            yield {"event": "token", "text": rem_spoken, "ttft_ms": first_tok_ms}
+        for tc in rem_calls:
+            tool_calls_emitted.append(tc)
+            yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+
+        full_emitted = (prefill_text + "".join(emitted_parts)).strip()
+        with self._lock:
+            if not aborted and not self._speak_abort_event.is_set():
+                self.pos0 = self.driver.decode_tokens(
+                    self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                )
+                self.pos0_turn_start = self.pos0
+                if full_emitted:
+                    self.turn_history.append((user_turn_text, full_emitted))
+                    if len(self.turn_history) > 16:
+                        self.turn_history = self.turn_history[-16:]
+                self._ensure_kv_headroom(needed=512)
+            pos0_snap = self.pos0
+        yield {
+            "event": "done",
+            "text": "".join(emitted_parts).strip(),
+            "tool_calls": tool_calls_emitted,
+            "ttft_ms": first_tok_ms or 0.0,
+            "pos0": pos0_snap,
+            "aborted": aborted,
+        }
+
+    def turn_tool_result_stream(
+        self,
+        tool_name: str,
+        result_json: str,
+        max_tokens: int = 160,
+        temperature: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Inject a completed tool result into seq_id=0 KV and stream the spoken report."""
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            self._speak_abort_event.clear()
+            self._ensure_kv_headroom(needed=384)
+            if self.turn_audio_open:
+                self._feeder.end_turn(self._seq_main)
+                self.driver.seq_rm(self._seq_main, self.pos0_turn_start, -1)
+                self.pos0 = self.pos0_turn_start
+                self.turn_audio_open = False
+
+            self.pos0_ai_start = self.pos0
+            tool_msg = (
+                f"[ツール実行結果: {tool_name}]\n{result_json}\n"
+                f"この結果をもとに、話し言葉で分かりやすく簡潔にユーザーへ報告してください。"
+                f"（<tool_call> は出力しないでください）"
+            )
+            prompt_str = (
+                self.profile.format_user_text_turn(tool_msg)
+                + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                + f"{self.profile.probe_open_bracket}{s_tag_char}{self.profile.probe_close_bracket}{self.profile.quote_open}"
+            )
+            toks = self.driver.tokenize(prompt_str, add_special=False, parse_special=True)
+            self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=True)
+            next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
         first_tok_ms: Optional[float] = None
         emitted_parts: List[str] = []
         aborted = False
@@ -811,7 +1066,7 @@ class StreamingKVBrain:
             if should_stop:
                 break
 
-        full_emitted = (prefill_text + "".join(emitted_parts)).strip()
+        full_emitted = "".join(emitted_parts).strip()
         with self._lock:
             if not aborted and not self._speak_abort_event.is_set():
                 self.pos0 = self.driver.decode_tokens(
@@ -819,14 +1074,14 @@ class StreamingKVBrain:
                 )
                 self.pos0_turn_start = self.pos0
                 if full_emitted:
-                    self.turn_history.append((user_turn_text, full_emitted))
+                    self.turn_history.append((f"[ツール結果: {tool_name}]", full_emitted))
                     if len(self.turn_history) > 16:
                         self.turn_history = self.turn_history[-16:]
                 self._ensure_kv_headroom(needed=512)
             pos0_snap = self.pos0
         yield {
             "event": "done",
-            "text": "".join(emitted_parts).strip(),
+            "text": full_emitted,
             "ttft_ms": first_tok_ms or 0.0,
             "pos0": pos0_snap,
             "aborted": aborted,
@@ -1152,6 +1407,7 @@ class _StreamingKVHandler(BaseHTTPRequestHandler):
                 res = brain.reset_session(
                     persona_prompt=body.get("persona_prompt"),
                     step_ms=body.get("step_ms"),
+                    tools=body.get("tools"),
                 )
                 self._send_json(res)
                 return
@@ -1202,6 +1458,17 @@ class _StreamingKVHandler(BaseHTTPRequestHandler):
                         recent_bc=body.get("recent_bc"),
                         prefill_text=str(body.get("prefill_text", "")),
                         prefill_is_complete=bool(body.get("prefill_is_complete", False)),
+                    )
+                )
+                return
+
+            if self.path == "/v1/duplex/turn/tool_result_stream":
+                self._send_sse(
+                    brain.turn_tool_result_stream(
+                        tool_name=str(body.get("tool_name", "")),
+                        result_json=str(body.get("result_json", "{}")),
+                        max_tokens=int(body.get("max_tokens", 160)),
+                        temperature=body.get("temperature"),
                     )
                 )
                 return
