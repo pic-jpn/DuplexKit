@@ -31,6 +31,7 @@ DEFAULT_SENSEVOICE_DIR = str(
 ENV_ASR_MODEL_DIR = os.environ.get("DUPLEX_ASR_MODEL_DIR", "").strip()
 
 _TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_CJK_SPACE_RE = re.compile(r"(?<=[\u3000-\u9fff\uff00-\uffef])\s+(?=[\u3000-\u9fff\uff00-\uffef])")
 
 
 def _detect_asr_kind(directory: Path) -> Optional[str]:
@@ -152,6 +153,8 @@ class SherpaSenseVoiceASR:
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         clean = _TAG_RE.sub("", raw_text).strip()
+        if self.asr_kind == "moonshine_v2" and clean:
+            clean = _CJK_SPACE_RE.sub("", clean)
         return clean
 
     def __call__(self, pcm_f32_bytes: bytes, sample_rate: int = 16000) -> str:

@@ -485,6 +485,7 @@ class StreamingKVBrain:
         self.turn_history: List[Tuple[str, str]] = []
         self._speak_abort_event = threading.Event()
         self._steer_abort_event = threading.Event()
+        self._speak_gen_id: int = 0
 
         self.pos1_sys: int = 0
         self.pos1: int = 0
@@ -644,6 +645,7 @@ class StreamingKVBrain:
             self._ensure_kv_headroom(needed=256)
 
             if not self.turn_audio_open:
+                self._speak_gen_id += 1
                 self.pos0_turn_start = self.pos0
                 open_prefix = (
                     self.profile.user_text_open()
@@ -878,6 +880,9 @@ class StreamingKVBrain:
         s_tag_char = self.profile.turn_tag_chars[2]
 
         with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
             self._speak_abort_event.clear()
             user_turn_text = self._feeder.last_text(self._seq_main) or "（ユーザー発話）"
             self._feeder.end_turn(self._seq_main)
@@ -937,7 +942,7 @@ class StreamingKVBrain:
         aborted = False
 
         for _ in range(max_tokens):
-            if self._speak_abort_event.is_set():
+            if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                 aborted = True
                 break
             tid = next_tid
@@ -946,7 +951,7 @@ class StreamingKVBrain:
             piece = self.driver.token_to_piece(tid)
 
             with self._lock:
-                if self._speak_abort_event.is_set():
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                     aborted = True
                     break
                 self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
@@ -979,7 +984,7 @@ class StreamingKVBrain:
 
         full_emitted = (prefill_text + "".join(emitted_parts)).strip()
         with self._lock:
-            if not aborted and not self._speak_abort_event.is_set():
+            if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
                 self.pos0 = self.driver.decode_tokens(
                     self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
                 )
@@ -1013,6 +1018,9 @@ class StreamingKVBrain:
         s_tag_char = self.profile.turn_tag_chars[2]
 
         with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
             self._speak_abort_event.clear()
             self._ensure_kv_headroom(needed=384)
             if self.turn_audio_open:
@@ -1042,7 +1050,7 @@ class StreamingKVBrain:
         aborted = False
 
         for _ in range(max_tokens):
-            if self._speak_abort_event.is_set():
+            if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                 aborted = True
                 break
             tid = next_tid
@@ -1051,7 +1059,7 @@ class StreamingKVBrain:
             piece = self.driver.token_to_piece(tid)
 
             with self._lock:
-                if self._speak_abort_event.is_set():
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                     aborted = True
                     break
                 self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
@@ -1068,7 +1076,7 @@ class StreamingKVBrain:
 
         full_emitted = "".join(emitted_parts).strip()
         with self._lock:
-            if not aborted and not self._speak_abort_event.is_set():
+            if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
                 self.pos0 = self.driver.decode_tokens(
                     self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
                 )
