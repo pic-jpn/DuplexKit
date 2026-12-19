@@ -23,7 +23,8 @@ import bench_gate3_qwen3_tts as g3q
 from faster_qwen3_tts import FasterQwen3TTS
 from gate3b_corpus import HETERONYM_CORPUS
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/gate3b_kanji_reading_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3b_kanji_reading_bench"
 g3q.WAV_DIR = OUT_DIR / "wavs" / "qwen3"
 
 

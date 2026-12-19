@@ -12,7 +12,7 @@
 .PARAMETER CodecDecoder
     Optional distilled codec decoder (default: w384-48k; pass "" for default codec)
 .PARAMETER RefWav
-    Reference WAV file to encode into a cached .voice.gguf (default: D:\Google Drive\DuplexKit\voice\sample_voice.wav)
+    Reference WAV file to encode into a cached .voice.gguf (default: <repo>\voice\sample_voice.wav)
 .PARAMETER VoiceName
     Registered voice name in speech serve (default: sample_voice)
 #>

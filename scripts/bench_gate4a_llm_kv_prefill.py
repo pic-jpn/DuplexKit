@@ -6,7 +6,7 @@ Gate 4a Benchmark:
   Suite L2: Policy A (partial_kana LLM reading assist) prompt compliance on 6 heteronym triggers.
 
 Saves report to:
-  D:/Google Drive/DuplexKit/eval_outputs/gate4_llm_kv_bench/report.json
+  eval_outputs/gate4_llm_kv_bench/report.json
 """
 import json
 import re
@@ -20,7 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 ENDPOINT = "http://127.0.0.1:8080/v1/chat/completions"
 MODEL_NAME = "gemma4-e4b"
-OUT_PATH = Path(r"D:\Google Drive\DuplexKit\eval_outputs\gate4_llm_kv_bench\report.json")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_PATH = REPO_ROOT / "eval_outputs" / "gate4_llm_kv_bench" / "report.json"
 
 SYSTEM_BASE = (
     "あなたは明るく親しみやすい日本語音声AIアシスタント「ソラ」です。\n"

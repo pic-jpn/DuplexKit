@@ -1,12 +1,16 @@
 param(
     [switch]$KeepLlamaRunning = $false,
     [string]$RefWav = "",
-    [string]$OutputDir = "/mnt/d/Google Drive/DuplexKit/eval_outputs/modular_duplex_v1",
+    [string]$OutputDir = "",
     [switch]$SkipMock = $false
 )
 
 $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$rootDir = Split-Path -Parent $scriptDir
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = Join-Path $rootDir "eval_outputs\modular_duplex_v1"
+}
 $llamaMgr = Join-Path $scriptDir "manage_win_llama_vulkan.ps1"
 $gateMgr = Join-Path $scriptDir "manage_win_turn_gate.ps1"
 

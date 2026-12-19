@@ -11,7 +11,9 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
-export PYTHONPATH="/mnt/d/Google Drive/DuplexKit"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}"
 
 /home/ayame/maai_talk_workspace/.venv/bin/python \
-  "/mnt/d/Google Drive/DuplexKit/scripts/demo_nextgen_l1_conversation.py"
+  "${SCRIPT_DIR}/demo_nextgen_l1_conversation.py"

@@ -12,7 +12,7 @@ export PYTORCH_HIP_ALLOC_CONF="max_split_size_mb:128"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
-SCRIPTS_DIR="/mnt/d/Google Drive/DuplexKit/scripts"
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAAI_PY="/home/ayame/maai_talk_workspace/.venv/bin/python"
 GATE2_PY="/home/ayame/universal_moshi_workspace/gate2_venv/bin/python"
 COSY_PP="/home/ayame/tts_eval_sandbox/CosyVoice:/home/ayame/tts_eval_sandbox/CosyVoice/third_party/Matcha-TTS:/home/ayame/tts_eval_sandbox/cosy_deps"

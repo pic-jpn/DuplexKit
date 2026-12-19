@@ -60,12 +60,17 @@ function Ensure-WinWebVenv {
     return $winVenvPy
 }
 
-$wslRefWav = $RefWav
-if ($wslRefWav -match '^([A-Za-z]):[\\/](.*)$') {
-    $drv = $Matches[1].ToLower()
-    $rest = $Matches[2] -replace '\\', '/'
-    $wslRefWav = "/mnt/$drv/$rest"
+function Convert-ToWslPath([string]$Path) {
+    if ($Path -match '^([A-Za-z]):[\\/](.*)$') {
+        $drv = $Matches[1].ToLower()
+        $rest = $Matches[2] -replace '\\', '/'
+        return "/mnt/$drv/$rest"
+    }
+    return $Path
 }
+
+$wslRefWav = Convert-ToWslPath $RefWav
+$wslWebServerSh = Convert-ToWslPath (Join-Path $scriptDir "run_web_server_wsl.sh")
 
 if (-not $Mock) {
     if ($StreamingKV) {
@@ -98,7 +103,7 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($wslRefWav)) {
             $pyArgs += @("--ref-wav", $wslRefWav)
         }
-        wsl -e bash "/mnt/d/Google Drive/DuplexKit/scripts/run_web_server_wsl.sh" @pyArgs
+        wsl -e bash "$wslWebServerSh" @pyArgs
     } else {
         $pyExe = Ensure-WinWebVenv
         if (-not [string]::IsNullOrWhiteSpace($RefWav)) {

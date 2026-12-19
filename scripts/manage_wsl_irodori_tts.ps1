@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Manage the local WSL (Ubuntu: /home/ayame/Irodori-TTS-v5) Irodori-TTS server (ROCm GPU + PDD 2-step).
-    Runs entirely inside WSL local storage (D:\wsl\Ubuntu) without consuming Google Drive storage.
+    Runs entirely inside WSL local storage without consuming cloud-synced storage.
 
 .PARAMETER Action
     Action to perform: start | stop | status | test | generate-refs | setup-rocm (default: status)

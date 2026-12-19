@@ -33,7 +33,15 @@ from irodori_tts.inference_runtime import (
     download_hf_checkpoint,
 )
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/irodori_v5_small_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "irodori_v5_small_bench"
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 BRIGHT_REF = "/home/ayame/maai_talk_workspace/voices/spk_bright_assistant.wav"
 CALM_REF = "/home/ayame/maai_talk_workspace/voices/spk_calm_operator.wav"
 
@@ -149,7 +157,7 @@ def main() -> None:
                 "wall_ms": wall_ms,
                 "rtf": rtf,
                 "stage_timings_ms": stages,
-                "wav": str(wav_path),
+                "wav": _to_repo_rel(wav_path),
                 **st,
             }
             runs.append(rec)
@@ -190,7 +198,7 @@ def main() -> None:
             "wall_ms": wall_ms,
             "rtf": rtf,
             "stage_timings_ms": stages,
-            "wav": str(wav_path),
+            "wav": _to_repo_rel(wav_path),
             **st,
         }
         runs.append(rec)

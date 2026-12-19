@@ -17,7 +17,7 @@ Usage (inside WSL2):
   export HF_HUB_OFFLINE=1
   export TRANSFORMERS_OFFLINE=1
   /home/ayame/maai_talk_workspace/.venv/bin/python \
-      "/mnt/d/Google Drive/DuplexKit/scripts/bench_gate1_turn_predictor.py"
+      scripts/bench_gate1_turn_predictor.py
 """
 
 from __future__ import annotations

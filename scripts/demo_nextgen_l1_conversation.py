@@ -26,9 +26,16 @@ import soundfile as sf
 import torch
 import torch.nn.functional as F
 
-REPO_ROOT = Path("/mnt/d/Google Drive/DuplexKit")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 
 from duplex_kit.llm.backends import SpeechStyleDirective
 from duplex_kit.models.config import DuplexKitConfig
@@ -108,14 +115,14 @@ def _save_mix_and_stereo(
     sf.write(str(mix_path), mix.numpy(), SR)
     sf.write(str(stereo_path), stereo.numpy(), SR)
     out = {
-        "mix_wav": str(mix_path),
-        "stereo_wav": str(stereo_path),
+        "mix_wav": _to_repo_rel(mix_path),
+        "stereo_wav": _to_repo_rel(stereo_path),
         "duration_sec": round(len(mix) / SR, 2),
     }
     if save_ai_only:
         ai_path = Path(f"{prefix}_ai_only.wav")
         sf.write(str(ai_path), a_cat.numpy(), SR)
-        out["ai_only_wav"] = str(ai_path)
+        out["ai_only_wav"] = _to_repo_rel(ai_path)
     return out
 
 

@@ -80,8 +80,16 @@ _mu.audio = _ma
 import cosyvoice.cli.model as cosy_model_mod
 from cosyvoice.cli.cosyvoice import AutoModel
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/gate3_bistream_tts_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3_bistream_tts_bench"
 WAV_DIR = OUT_DIR / "wavs" / "cosyvoice3"
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 MANIFEST_PATH = Path("/home/ayame/maai_talk_workspace/voices/voices_manifest.json")
 COSY_SNAP_ROOT = Path("/home/ayame/.cache/huggingface/hub/models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512/snapshots")
 
@@ -256,7 +264,7 @@ def run_one(
         WAV_DIR.mkdir(parents=True, exist_ok=True)
         wav_path = WAV_DIR / f"{suite}_{script_type}_{prompt_id}.wav"
         sf.write(str(wav_path), full_audio, sr)
-        wav_path_str = str(wav_path)
+        wav_path_str = _to_repo_rel(wav_path)
 
     return {
         "suite": suite,

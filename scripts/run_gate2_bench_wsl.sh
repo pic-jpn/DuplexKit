@@ -8,7 +8,8 @@ export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
-SCRIPT="/mnt/d/Google Drive/DuplexKit/scripts/bench_gate2_streaming_ear.py"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${SCRIPT_DIR}/bench_gate2_streaming_ear.py"
 
 echo "=== [1/4] Running sherpa-onnx candidates (gate2_venv) ==="
 /home/ayame/universal_moshi_workspace/gate2_venv/bin/python -u "${SCRIPT}" --part sherpa --threads 4

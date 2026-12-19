@@ -26,7 +26,13 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 from gate3b_corpus import BACKCHANNEL_ITEM, HETERONYM_CORPUS
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/gate3b_kanji_reading_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3b_kanji_reading_bench"
+
+
+def _resolve_repo_path(path_str: str) -> str:
+    p = Path(path_str)
+    return str(p if p.is_absolute() else (REPO_ROOT / p))
 MANIFEST_PATH = Path("/home/ayame/maai_talk_workspace/voices/voices_manifest.json")
 WHISPER_SNAP_ROOT = Path("/home/ayame/.cache/huggingface/hub/models--Systran--faster-whisper-small/snapshots")
 SV_DIR = Path("/home/ayame/universal_moshi_workspace/gate2_models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
@@ -119,7 +125,7 @@ def run_spk_and_whisper() -> None:
     with torch.inference_mode():
         for row in all_rows:
             wp = row["wav_path"]
-            w24 = _load_wav(wp, 24000)
+            w24 = _load_wav(_resolve_repo_path(wp), 24000)
             if len(w24) < 3600:
                 sim_map[wp] = 0.0
                 continue
@@ -137,7 +143,7 @@ def run_spk_and_whisper() -> None:
     whisper_map: Dict[str, str] = {}
     for row in all_rows:
         wp = row["wav_path"]
-        w16 = _load_wav(wp, 16000)
+        w16 = _load_wav(_resolve_repo_path(wp), 16000)
         segs, _info = wm.transcribe(
             w16,
             language="ja",
@@ -206,7 +212,7 @@ def run_sensevoice_and_merge() -> None:
     item_by_id = {x["id"]: x for x in HETERONYM_CORPUS + [BACKCHANNEL_ITEM]}
 
     def transcribe_sv(wp: str) -> str:
-        w16 = _load_wav(wp, 16000)
+        w16 = _load_wav(_resolve_repo_path(wp), 16000)
         if len(w16) < 1600:
             return ""
         s = sv_rec.create_stream()

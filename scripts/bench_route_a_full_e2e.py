@@ -21,6 +21,13 @@ import torch.nn.functional as F
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT_DIR).as_posix()
+    except ValueError:
+        return str(path)
+
 from duplex_kit.models.config import DuplexKitConfig
 from duplex_kit.runtime.native_audio_duplex import (
     NativeAudioDuplexBrain,
@@ -84,7 +91,9 @@ def main() -> None:
     brain = NativeAudioDuplexBrain(api_base_url="http://127.0.0.1:8080/v1", model_name="gemma4-12b")
     tts = HTTPZeroShotTTSBackend(endpoint_url="http://127.0.0.1:7860/tts", sample_rate=24000, default_steps=4)
 
-    ref_wav_wsl = "/mnt/d/Google Drive/DuplexKit/voice/sample_voice.wav"
+    ref_wav_wsl = str(ROOT_DIR / "voice" / "sample_voice.wav")
+    if len(ref_wav_wsl) >= 3 and ref_wav_wsl[1] == ":" and ref_wav_wsl[2] in ("\\", "/"):
+        ref_wav_wsl = f"/mnt/{ref_wav_wsl[0].lower()}/" + ref_wav_wsl[3:].replace("\\", "/")
     spk = SpeakerProfile(speaker_id="spk_custom_default", ref_wav_path=ref_wav_wsl)
     persona = "あなたは明るく親しみやすい標準語を話すAIアシスタント『アイ』です。自然なテンポで分かりやすく丁寧に応答します。"
 
@@ -192,7 +201,7 @@ def main() -> None:
             "generated_audio_sec": round(audio_sec, 2),
             "clauses": clauses_text,
             "reply": full_reply,
-            "wav_path": str(out_wav_path),
+            "wav_path": _to_repo_rel(out_wav_path),
         }
         report.append(row)
         print(

@@ -21,8 +21,13 @@ import numpy as np
 import sherpa_onnx
 import soundfile as sf
 
-REPO_ROOT = Path("/mnt/d/Google Drive/DuplexKit")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3_bistream_tts_bench"
+
+
+def _resolve_repo_path(path_str: str) -> Path:
+    p = Path(path_str)
+    return p if p.is_absolute() else (REPO_ROOT / p)
 SV_DIR = Path("/home/ayame/universal_moshi_workspace/gate2_models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
 IRODORI_REPORT = REPO_ROOT / "eval_outputs" / "irodori_v4_bench" / "bench_report.json"
 
@@ -103,7 +108,7 @@ def main() -> None:
     )
 
     def transcribe(wav_path: str) -> str:
-        wav = load_wav_16k(Path(wav_path))
+        wav = load_wav_16k(_resolve_repo_path(wav_path))
         if len(wav) < 1600:
             return ""
         s = sv_rec.create_stream()
@@ -122,7 +127,7 @@ def main() -> None:
         for row in raw_ir:
             if row.get("tag") == "v41_small_mf" and row.get("steps") == 4:
                 wp = row.get("wav", "")
-                hyp = transcribe(wp) if (wp and Path(wp).exists()) else ""
+                hyp = transcribe(wp) if (wp and _resolve_repo_path(wp).exists()) else ""
                 cer = char_error_rate(row["text"], hyp) if hyp or row["text"] else None
                 irodori_rows.append({
                     "suite": "baseline_irodori_v41_small_mf_s4",
@@ -143,7 +148,7 @@ def main() -> None:
     for dataset_name, data in (("qwen3", qwen_data), ("cosyvoice3", cosy_data)):
         for row in data.get("runs", []):
             wp = row.get("wav_path")
-            if wp and Path(wp).exists():
+            if wp and _resolve_repo_path(wp).exists():
                 hyp = transcribe(wp)
                 row["asr_hyp"] = hyp
                 row["cer"] = char_error_rate(row["text"], hyp)

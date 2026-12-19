@@ -43,8 +43,16 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 from gate3b_corpus import BACKCHANNEL_ITEM, HETERONYM_CORPUS
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/gate3b_kanji_reading_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3b_kanji_reading_bench"
 WAV_DIR = OUT_DIR / "wavs" / "miotts"
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 MANIFEST_PATH = Path("/home/ayame/maai_talk_workspace/voices/voices_manifest.json")
 
 MIOTTS_SNAP_ROOT = Path("/home/ayame/.cache/huggingface/hub/models--Aratako--MioTTS-0.6B/snapshots")
@@ -413,7 +421,7 @@ def main() -> None:
                 "ms_per_speech_token": metrics["ms_per_speech_token"],
                 "audio_sec": metrics["audio_sec"],
                 "rtf": metrics["rtf"],
-                "wav_path": str(wav_path),
+                "wav_path": _to_repo_rel(wav_path),
             }
             runs.append(row)
             print(

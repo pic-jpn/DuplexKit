@@ -8,7 +8,9 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export PYTORCH_ALLOC_CONF="max_split_size_mb:128"
 export PYTORCH_HIP_ALLOC_CONF="max_split_size_mb:128"
-export PYTHONPATH="/mnt/d/Google Drive/DuplexKit"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}"
 
 exec /home/ayame/Irodori-TTS/.venv/bin/python -u \
-    "/mnt/d/Google Drive/DuplexKit/scripts/web_server.py" "$@"
+    "${SCRIPT_DIR}/web_server.py" "$@"

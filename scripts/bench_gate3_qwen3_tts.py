@@ -31,11 +31,24 @@ if FASTER_QWEN3_REPO not in sys.path:
 from faster_qwen3_tts import FasterQwen3TTS
 from faster_qwen3_tts.sampling import apply_repetition_penalty, sample_logits
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/gate3_bistream_tts_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "gate3_bistream_tts_bench"
 WAV_DIR = OUT_DIR / "wavs" / "qwen3"
 MANIFEST_PATH = Path("/home/ayame/maai_talk_workspace/voices/voices_manifest.json")
 MODEL_ID = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
 QWEN3_SNAP_ROOT = Path("/home/ayame/.cache/huggingface/hub/models--Qwen--Qwen3-TTS-12Hz-0.6B-Base/snapshots")
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _resolve_repo_path(path_str: str) -> Path:
+    p = Path(path_str)
+    return p if p.is_absolute() else (REPO_ROOT / p)
 
 
 def resolve_qwen3_dir() -> str:
@@ -250,7 +263,7 @@ def run_standard_streaming(
         WAV_DIR.mkdir(parents=True, exist_ok=True)
         wav_path = WAV_DIR / f"{tag}_{prompt['id']}.wav"
         sf.write(str(wav_path), full_audio, sr)
-        wav_path_str = str(wav_path)
+        wav_path_str = _to_repo_rel(wav_path)
 
     return {
         "suite": tag,
@@ -590,7 +603,7 @@ def run_bistream_qwen3(
         "audio_sec": round(audio_sec, 3),
         "rtf": round((total_wall_ms / 1000.0) / max(audio_sec, 1e-6), 3),
         "chunk_count": len(pcm_chunks),
-        "wav_path": str(wav_path),
+        "wav_path": _to_repo_rel(wav_path),
     }
 
 
@@ -628,18 +641,18 @@ def compute_speaker_similarities() -> None:
                 data = json.load(f)
             for row in data.get("runs", []):
                 wp = row.get("wav_path")
-                if wp and Path(wp).exists():
-                    candidates.append((wp, row["speaker"], wp))
+                if wp and _resolve_repo_path(wp).exists():
+                    candidates.append((wp, row["speaker"], str(_resolve_repo_path(wp))))
 
-    irodori_report = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/irodori_v4_bench/bench_report.json")
+    irodori_report = REPO_ROOT / "eval_outputs" / "irodori_v4_bench" / "bench_report.json"
     if irodori_report.exists():
         with open(irodori_report, "r", encoding="utf-8") as f:
             irodori_rows = json.load(f)
         for row in irodori_rows:
             if row.get("tag") == "v41_small_mf" and row.get("steps") == 4:
                 wp = row.get("wav")
-                if wp and Path(wp).exists():
-                    candidates.append((wp, row["speaker"], wp))
+                if wp and _resolve_repo_path(wp).exists():
+                    candidates.append((wp, row["speaker"], str(_resolve_repo_path(wp))))
 
     sim_map: Dict[str, float] = {}
     for key, spk_id, wp in candidates:

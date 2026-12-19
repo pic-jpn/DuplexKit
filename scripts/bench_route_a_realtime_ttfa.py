@@ -92,7 +92,9 @@ def main() -> None:
         res_mb = torch.cuda.memory_reserved() / (1024 * 1024)
         print(f"  TTS loaded on GPU: allocated={alloc_mb:.1f} MB, reserved={res_mb:.1f} MB", flush=True)
     io_mgr = LocalFullDuplexAudioIO(engine=engine, enable_aec=False)
-    ref_wav_wsl = "/mnt/d/Google Drive/DuplexKit/voice/sample_voice.wav"
+    ref_wav_wsl = str(ROOT_DIR / "voice" / "sample_voice.wav")
+    if len(ref_wav_wsl) >= 3 and ref_wav_wsl[1] == ":" and ref_wav_wsl[2] in ("\\", "/"):
+        ref_wav_wsl = f"/mnt/{ref_wav_wsl[0].lower()}/" + ref_wav_wsl[3:].replace("\\", "/")
     session = engine.start_session(
         persona_prompt=(
             "あなたは明るく親しみやすい標準語を話すAIアシスタント『アイ』です。"

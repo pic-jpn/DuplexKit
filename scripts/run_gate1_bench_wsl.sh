@@ -8,5 +8,7 @@ export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 exec /home/ayame/maai_talk_workspace/.venv/bin/python -u \
-    "/mnt/d/Google Drive/DuplexKit/scripts/bench_gate1_turn_predictor.py"
+    "${SCRIPT_DIR}/bench_gate1_turn_predictor.py"

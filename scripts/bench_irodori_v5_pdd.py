@@ -25,7 +25,15 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 sys.path.insert(0, "/home/ayame/Irodori-TTS-v5")
 
-OUT_DIR = Path("/mnt/d/Google Drive/DuplexKit/eval_outputs/irodori_v5_pdd_bench")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "eval_outputs" / "irodori_v5_pdd_bench"
+
+
+def _to_repo_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return str(path)
 BRIGHT_REF = "/home/ayame/maai_talk_workspace/voices/spk_bright_assistant.wav"
 CALM_REF = "/home/ayame/maai_talk_workspace/voices/spk_calm_operator.wav"
 
@@ -176,7 +184,7 @@ def run_single_variant(
             "wall_ms": wall_ms,
             "rtf": rtf,
             "stage_timings_ms": stages,
-            "wav": str(wav_path),
+            "wav": _to_repo_rel(wav_path),
             **st,
         }
         runs.append(rec)
