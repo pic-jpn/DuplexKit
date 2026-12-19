@@ -18,7 +18,10 @@
 - **2 トラック全二重スタジオ Web UI**:
   - **1. セットアップ画面**: 話者・参照音声 WAV・ペルソナ・AEC・音量を事前設定＆ローカル保存
   - **2. 全幅デモ画面**: 上段（ユーザー入力波形）と下段（AI 出力波形＋リアルタイムテキスト）を 20ms 解像度で完全時間同期表示し、Double-Talk・相槌（緑波形）・Barge-in（赤マーカー）を可視化
-- **モデル非依存アダプタ構成**: [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)（Layer 1）＋ `kv_profiles.py`（Layer 2）により、Gemma 4 のような Causal Streaming Audio Encoder（Mode 1）と Non-Causal Encoder（Mode 2）を透過的に扱えます。
+- **3 モード自動切替のモデル非依存構成**: [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)（Layer 1）＋ `kv_profiles.py`（Layer 2）により、起動時のケーパビリティ判定だけで以下 3 モードを透過的に切り替えます（モデル名ハードコードなし）：
+  - **`AUDIO_STREAM`**: Gemma 4 E4B のような Causal Streaming Audio Encoder（音声を直接 KV 投入）
+  - **`AUDIO_BATCH`**: Non-Causal Audio Encoder（PCM 蓄積＋再エンコード）
+  - **`TEXT_ONLY`（Streaming ASR → テキスト KV）**: `mmproj` を持たない **任意のテキスト GGUF LLM**（Gemma 4 12B / Qwen3 8B 等）を CPU `sherpa-onnx` SenseVoiceSmall INT8 + LCP 差分ロールバックでそのまま全二重対話化
 - **超低遅延ゼロショット TTS**: [`speech.cpp`](https://github.com/nyosegawa/speech.cpp)（[Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`）と連携し、TTS 初回生成 ~30–110ms で自然な日本語発話を合成します。
 - **1 モデル共有マルチエージェント対応**: `n_seq_max=4` による KV シーケンス分離で、1 つの GPU モデル上で 2 体の AI 同士がリアルタイムに全二重会話するデモ（`scripts/record_ai_to_ai_demo.py`）も動作します。
 
@@ -79,8 +82,14 @@ flowchart TB
 ### 2. Web UI の起動（Windows）
 
 ```powershell
-# Streaming KV（Route-B）フル構成で起動
+# 1. 音声ネイティブ Streaming KV（Gemma 4 E4B + mmproj）で起動
 powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV
+
+# 2. 任意のテキスト専用 GGUF モデル（TEXT_ONLY + CPU SenseVoice ASR）で起動
+powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -Model "$env:LOCALAPPDATA\DuplexKit\models\Qwen3-8B-Q4_K_M.gguf"
+
+# 3. Gemma 4 12B（音声非対応モデル）を TEXT_ONLY + ASR で起動
+powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -TextOnly -ModelSize 12B
 ```
 
 起動後、ブラウザで `http://127.0.0.1:8765` を開きます。

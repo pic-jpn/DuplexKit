@@ -21,15 +21,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
-    from duplex_kit.llm.kv_driver import BaseKVDriver, create_kv_driver
+    from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, create_kv_driver
     from duplex_kit.llm.kv_profiles import (
         ModelKVProfile,
         ThoughtStreamFilter,
@@ -39,7 +41,7 @@ except ModuleNotFoundError:
     _LLM_DIR = str(Path(__file__).resolve().parent)
     if _LLM_DIR not in sys.path:
         sys.path.insert(0, _LLM_DIR)
-    from kv_driver import BaseKVDriver, create_kv_driver  # type: ignore
+    from kv_driver import BaseKVDriver, KVInputMode, create_kv_driver  # type: ignore
     from kv_profiles import (  # type: ignore
         ModelKVProfile,
         ThoughtStreamFilter,
@@ -73,6 +75,146 @@ TURN_SYSTEM_TEMPLATE = """{persona_prompt}
 - [B] を選んだら直後に「」で囲んだ2〜5文字の短い相槌1語だけを出す（例: [B]「うん」 / [B]「なるほど」 / [B]「へえ！」）。
 - [S] を選んだら直後に「」で囲んだ、話し言葉として自然で簡潔な日本語の応答（1〜3文）だけを出力する（例: [S]「こんにちは！今日はどうされましたか？」）。思考過程や説明文は一切書かない。"""
 
+
+def _format_tools_prompt_section(tools: Optional[List[Dict[str, Any]]]) -> str:
+    if not tools:
+        return ""
+    lines = [
+        "",
+        "利用可能な外部ツール:",
+    ]
+    for t in tools:
+        name = str(t.get("name", "")).strip()
+        desc = str(t.get("description", "")).strip()
+        params = json.dumps(t.get("parameters", {}), ensure_ascii=False)
+        if name:
+            lines.append(f"- {name}: {desc} / 引数JSON: {params}")
+    lines.extend(
+        [
+            "",
+            "ツール呼び出しルール:",
+            "- ユーザーが天気予報などリアルタイム情報や外部ツールの実行を求めた場合のみ、[S]「...」の中で最初に短い一言（例: ちょっと調べてみますね！）を言った直後に `<tool_call>{\"name\": \"ツール名\", \"arguments\": {...}}</tool_call>` を出力する。",
+            "- 例: [S]「ちょっと調べてみますね！<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"location\": \"東京\"}}</tool_call>」",
+            "- 通常の雑談やツールが不要な質問では絶対に `<tool_call>` を出力しない。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class _ToolCallStreamInterceptor:
+    """
+    Separates spoken text from `<tool_call>{...}</tool_call>` inside a streaming response.
+    Text before `<tool_call>` is emitted immediately for zero-latency TTS;
+    once `</tool_call>` closes, emits a parsed tool_call dict.
+    """
+
+    _OPEN = "<tool_call>"
+    _CLOSE = "</tool_call>"
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_call: bool = False
+        self._call_buf: str = ""
+        self.parsed_calls: List[Dict[str, Any]] = []
+
+    def feed(self, text: str) -> Tuple[str, List[Dict[str, Any]]]:
+        if not text:
+            return "", []
+        emitted_parts: List[str] = []
+        new_calls: List[Dict[str, Any]] = []
+
+        if self._in_call:
+            self._call_buf += text
+        else:
+            self._buf += text
+
+        while True:
+            if not self._in_call:
+                idx = self._buf.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        emitted_parts.append(self._buf[:idx])
+                    self._call_buf = self._buf[idx + len(self._OPEN) :]
+                    self._buf = ""
+                    self._in_call = True
+                    continue
+                # Hold back any suffix that could be a partial "<tool_call>" prefix
+                hold = 0
+                max_k = min(len(self._buf), len(self._OPEN) - 1)
+                for k in range(max_k, 0, -1):
+                    if self._OPEN.startswith(self._buf[-k:]):
+                        hold = k
+                        break
+                if hold > 0:
+                    safe = self._buf[:-hold]
+                    if safe:
+                        emitted_parts.append(safe)
+                    self._buf = self._buf[-hold:]
+                else:
+                    if self._buf:
+                        emitted_parts.append(self._buf)
+                        self._buf = ""
+                break
+            else:
+                end_idx = self._call_buf.find(self._CLOSE)
+                if end_idx == -1:
+                    break
+                raw_json = self._call_buf[:end_idx].strip()
+                rest = self._call_buf[end_idx + len(self._CLOSE) :]
+                self._call_buf = ""
+                self._in_call = False
+                parsed = self._parse_tool_json(raw_json)
+                if parsed is not None:
+                    self.parsed_calls.append(parsed)
+                    new_calls.append(parsed)
+                if rest:
+                    self._buf += rest
+                    continue
+                break
+
+        return "".join(emitted_parts), new_calls
+
+    def flush(self) -> Tuple[str, List[Dict[str, Any]]]:
+        new_calls: List[Dict[str, Any]] = []
+        if self._in_call and self._call_buf.strip():
+            parsed = self._parse_tool_json(self._call_buf.strip())
+            if parsed is not None:
+                self.parsed_calls.append(parsed)
+                new_calls.append(parsed)
+            self._call_buf = ""
+            self._in_call = False
+        rem = self._buf
+        self._buf = ""
+        return rem, new_calls
+
+    @staticmethod
+    def _parse_tool_json(raw: str) -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        s = raw.strip()
+        # Extract outermost JSON object if extra characters surround it
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if m:
+            s = m.group(0)
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        name = str(obj.get("name", "")).strip()
+        args = obj.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        if not name:
+            return None
+        return {"name": name, "arguments": args}
+
 OVERLAP_SYSTEM_PROMPT = """あなたは全二重音声対話AIのオーバーラップ制御器です。
 AIが現在発話している最中に、ユーザーの音声がリアルタイムに少しずつ入ってきます。
 AIがすでに話した内容と、これから話す予定の内容、そして入ってきたユーザー音声をもとに、今とるべき行動を先頭1文字タグで即座に選んでください。
@@ -84,6 +226,135 @@ AIがすでに話した内容と、これから話す予定の内容、そして
 - [T] STEER: ユーザーの感想・質問・要望・話題転換がもう聞き取れた。直後に自然な軌道修正の応答文を1〜2文で続ける。
 
 [T] を選んだ場合のみ、直後に「」で囲んだ軌道修正の日本語応答（1〜2文）だけを出力してください（例: [T]「あ、わかりました！カフェの話題に戻しましょう。」）。思考過程や説明文は一切書かないでください。"""
+
+
+# ---------------------------------------------------------------------------
+# Strategy Layer: Capability-Driven Turn Input Feeders (Audio vs ASR->Text)
+# ---------------------------------------------------------------------------
+class _BaseTurnInputFeeder:
+    """Mode-specific turn input strategy selected automatically from caps.input_mode."""
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        raise NotImplementedError
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        """Returns (new_pos, n_emitted_or_changed, extra_meta)."""
+        raise NotImplementedError
+
+    def end_turn(self, seq_id: int) -> None:
+        raise NotImplementedError
+
+    def last_text(self, seq_id: int) -> str:
+        return ""
+
+
+class _AudioTurnInputFeeder(_BaseTurnInputFeeder):
+    """Handles AUDIO_STREAM (Gemma 4) and AUDIO_BATCH (non-streaming audio encoder)."""
+
+    def __init__(self, driver: BaseKVDriver):
+        self.driver = driver
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        return self.driver.audio_begin(
+            seq_id=seq_id,
+            start_pos=start_pos,
+            step_ms=step_ms,
+            audio_open_prefix=open_prefix,
+        )
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        new_pos, n_rows = self.driver.audio_push_and_sync(
+            seq_id=seq_id,
+            pcm_f32_bytes=pcm_f32_bytes,
+            current_pos=current_pos,
+        )
+        return new_pos, n_rows, {}
+
+    def end_turn(self, seq_id: int) -> None:
+        self.driver.audio_end(seq_id)
+
+
+class _TextTurnInputFeeder(_BaseTurnInputFeeder):
+    """Handles TEXT_ONLY mode (Streaming ASR -> LCP incremental Text KV)."""
+
+    def __init__(
+        self,
+        driver: BaseKVDriver,
+        sample_rate: int = 16000,
+        asr_transcribe_fn: Optional[Callable[[bytes, int], str]] = None,
+    ):
+        self.driver = driver
+        self.sample_rate = int(sample_rate or 16000)
+        self.asr_transcribe_fn = asr_transcribe_fn
+        self._pcm_accum: Dict[int, bytearray] = {}
+        self._last_texts: Dict[int, str] = {}
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        self._pcm_accum[seq_id] = bytearray()
+        self._last_texts[seq_id] = ""
+        return self.driver.text_begin(
+            seq_id=seq_id,
+            start_pos=start_pos,
+            text_open_prefix=open_prefix,
+        )
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        resolved_text = text
+        if resolved_text is None:
+            if pcm_f32_bytes:
+                buf = self._pcm_accum.setdefault(seq_id, bytearray())
+                buf.extend(pcm_f32_bytes)
+            if self.asr_transcribe_fn is None:
+                raise RuntimeError(
+                    "TEXT_ONLY mode requires either explicit `text` input or an `asr_transcribe_fn`."
+                )
+            acc = bytes(self._pcm_accum.get(seq_id, b""))
+            resolved_text = (self.asr_transcribe_fn(acc, self.sample_rate) or "").strip()
+        else:
+            resolved_text = resolved_text.strip()
+
+        if not resolved_text:
+            return current_pos, 0, {"asr_text": "", "n_reused": 0, "n_decoded": 0}
+
+        new_pos, n_reused, n_decoded = self.driver.text_sync(
+            seq_id=seq_id,
+            text=resolved_text,
+            current_pos=current_pos,
+        )
+        self._last_texts[seq_id] = resolved_text
+        # Report positive rows whenever we have non-empty text so Logit Probe runs even if
+        # ASR hypothesis stabilized (n_decoded == 0) and caller wants to re-probe.
+        n_rows = n_decoded if n_decoded > 0 else max(1, n_reused)
+        return new_pos, n_rows, {
+            "asr_text": resolved_text,
+            "n_reused": int(n_reused),
+            "n_decoded": int(n_decoded),
+        }
+
+    def end_turn(self, seq_id: int) -> None:
+        self.driver.text_end(seq_id)
+        self._pcm_accum.pop(seq_id, None)
+
+    def last_text(self, seq_id: int) -> str:
+        return self._last_texts.get(seq_id, "")
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +380,8 @@ class StreamingKVBrain:
         seq_ovl: int = 1,
         driver_lock: Optional[threading.RLock] = None,
         owns_driver: bool = True,
+        asr_transcribe_fn: Optional[Callable[[bytes, int], str]] = None,
+        asr_model_dir: str = "",
     ):
         self.model_path = model_path
         self.mmproj_path = mmproj_path
@@ -154,7 +427,31 @@ class StreamingKVBrain:
         )
 
         self.sample_rate = self.caps.sample_rate
-        self.support_stream = self.caps.supports_audio_stream
+        self.input_mode = self.caps.input_mode
+        self.support_stream = (self.input_mode == KVInputMode.AUDIO_STREAM)
+        self.is_text_only = (self.input_mode == KVInputMode.TEXT_ONLY)
+        self._asr_engine: Optional[Any] = None
+
+        if self.is_text_only:
+            resolved_asr_fn = asr_transcribe_fn
+            if resolved_asr_fn is None:
+                try:
+                    from duplex_kit.audio.sherpa_streaming_asr import (
+                        SherpaSenseVoiceASR,
+                        find_default_asr_model_dir,
+                    )
+                    if find_default_asr_model_dir(asr_model_dir) is not None:
+                        self._asr_engine = SherpaSenseVoiceASR(model_dir=asr_model_dir)
+                        resolved_asr_fn = self._asr_engine
+                except Exception as exc:
+                    print(f"[StreamingKVBrain] Auto-ASR init skipped: {exc}")
+            self._feeder: _BaseTurnInputFeeder = _TextTurnInputFeeder(
+                self.driver,
+                sample_rate=self.sample_rate,
+                asr_transcribe_fn=resolved_asr_fn,
+            )
+        else:
+            self._feeder = _AudioTurnInputFeeder(self.driver)
 
         # Resolve single-token tag IDs from the active model's tokenizer
         self.turn_tags = self._resolve_tag_tokens(self.profile.turn_tag_chars, ("W", "B", "S", "I"))
@@ -177,7 +474,9 @@ class StreamingKVBrain:
 
         # Session state
         self.persona_prompt: str = "あなたは明るく親しみやすい日本語の音声対話AIです。"
-        self.step_ms: int = self.profile.effective_step_ms(self.support_stream)
+        self.tools_schema: List[Dict[str, Any]] = []
+        # TEXT_ONLY + fast CPU ASR uses snappy streaming cadence (240ms) rather than heavy audio re-encode (480ms)
+        self.step_ms: int = self.profile.effective_step_ms(self.support_stream or self.is_text_only)
         self.pos0_sys: int = 0
         self.pos0_turn_start: int = 0
         self.pos0_ai_start: int = 0
@@ -186,6 +485,7 @@ class StreamingKVBrain:
         self.turn_history: List[Tuple[str, str]] = []
         self._speak_abort_event = threading.Event()
         self._steer_abort_event = threading.Event()
+        self._speak_gen_id: int = 0
 
         self.pos1_sys: int = 0
         self.pos1: int = 0
@@ -193,12 +493,12 @@ class StreamingKVBrain:
 
         # Warmup & initialize default session
         self.reset_session(self.persona_prompt, step_ms=self.step_ms)
-        self.driver.warmup_audio(step_ms=self.step_ms)
-        mode_str = "streaming" if self.support_stream else "reencode"
+        if not self.is_text_only:
+            self.driver.warmup_audio(step_ms=self.step_ms)
         print(
             f"[StreamingKVBrain] ready in {(time.perf_counter()-t0)*1000:.0f} ms | "
             f"driver={self.caps.driver_name} profile={self.profile.name} "
-            f"audio_mode={mode_str} sr={self.sample_rate} n_ctx={self.n_ctx} "
+            f"input_mode={self.input_mode} sr={self.sample_rate} n_ctx={self.n_ctx} "
             f"arch={self.caps.architecture or 'unknown'}"
         )
 
@@ -221,6 +521,7 @@ class StreamingKVBrain:
             "driver": self.caps.driver_name,
             "architecture": self.caps.architecture,
             "model_name": self.caps.model_name or os.path.basename(self.model_path),
+            "input_mode": self.input_mode,
             "sample_rate": self.sample_rate,
             "supports_audio_stream": self.support_stream,
             "supports_partial_rollback": self.caps.supports_partial_rollback,
@@ -235,7 +536,7 @@ class StreamingKVBrain:
         self.pos0_turn_start = self.pos0_sys
         self.pos0_ai_start = self.pos0_sys
         self.turn_audio_open = False
-        self.driver.audio_end(self._seq_main)
+        self._feeder.end_turn(self._seq_main)
 
         recent = self.turn_history[-keep_recent_turns:] if keep_recent_turns > 0 else []
         if not recent:
@@ -276,6 +577,7 @@ class StreamingKVBrain:
         self,
         persona_prompt: Optional[str] = None,
         step_ms: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         self._speak_abort_event.set()
         self._steer_abort_event.set()
@@ -284,9 +586,13 @@ class StreamingKVBrain:
             self._steer_abort_event.clear()
             if persona_prompt:
                 self.persona_prompt = persona_prompt
-            self.step_ms = self.profile.effective_step_ms(self.support_stream, requested_step_ms=step_ms)
-            self.driver.audio_end(self._seq_main)
-            self.driver.audio_end(self._seq_ovl)
+            if tools is not None:
+                self.tools_schema = list(tools)
+            self.step_ms = self.profile.effective_step_ms(
+                self.support_stream or self.is_text_only, requested_step_ms=step_ms
+            )
+            self._feeder.end_turn(self._seq_main)
+            self._feeder.end_turn(self._seq_ovl)
             self.overlap_active = False
             self.turn_audio_open = False
             self.turn_history.clear()
@@ -297,9 +603,10 @@ class StreamingKVBrain:
                 self.driver.seq_rm(self._seq_main, 0, -1)
                 self.driver.seq_rm(self._seq_ovl, 0, -1)
 
-            sys0 = self.profile.format_system_turn(
-                TURN_SYSTEM_TEMPLATE.format(persona_prompt=self.persona_prompt)
+            sys0_text = TURN_SYSTEM_TEMPLATE.format(persona_prompt=self.persona_prompt) + _format_tools_prompt_section(
+                self.tools_schema
             )
+            sys0 = self.profile.format_system_turn(sys0_text)
             tok0 = self.driver.tokenize(
                 sys0, add_special=self.profile.add_bos_on_system, parse_special=True
             )
@@ -322,41 +629,51 @@ class StreamingKVBrain:
                 "step_ms": self.step_ms,
                 "sample_rate": self.sample_rate,
                 "profile": self.profile.name,
+                "input_mode": self.input_mode,
                 "supports_audio_stream": self.support_stream,
                 "calibration": self.profile.calibration.to_dict(),
             }
 
     def turn_push_probe(
         self,
-        pcm_f32_bytes: bytes,
+        pcm_f32_bytes: bytes = b"",
         generate_bc: bool = False,
+        text: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
             self._ensure_kv_headroom(needed=256)
 
             if not self.turn_audio_open:
+                self._speak_gen_id += 1
                 self.pos0_turn_start = self.pos0
-                open_prefix = self.profile.user_audio_open(self.support_stream)
-                self.pos0 = self.driver.audio_begin(
+                open_prefix = (
+                    self.profile.user_text_open()
+                    if self.is_text_only
+                    else self.profile.user_audio_open(self.support_stream)
+                )
+                self.pos0 = self._feeder.begin_turn(
                     seq_id=self._seq_main,
                     start_pos=self.pos0,
                     step_ms=self.step_ms,
-                    audio_open_prefix=open_prefix,
+                    open_prefix=open_prefix,
                 )
                 self.turn_audio_open = True
 
-            self.pos0, n_rows = self.driver.audio_push_and_sync(
+            self.pos0, n_rows, extra_meta = self._feeder.push_and_sync(
                 seq_id=self._seq_main,
-                pcm_f32_bytes=pcm_f32_bytes,
                 current_pos=self.pos0,
+                pcm_f32_bytes=pcm_f32_bytes,
+                text=text,
             )
             if n_rows <= 0:
-                return {
+                res_empty: Dict[str, Any] = {
                     "probed": False,
                     "n_rows": int(n_rows),
                     "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
+                res_empty.update(extra_meta)
+                return res_empty
 
             pos_before_probe = self.pos0
             pos_after_probe = self.driver.decode_tokens(
@@ -399,7 +716,7 @@ class StreamingKVBrain:
             self.driver.seq_rm(self._seq_main, pos_before_probe, -1)
             self.pos0 = pos_before_probe
 
-            return {
+            out: Dict[str, Any] = {
                 "probed": True,
                 "n_rows": int(n_rows),
                 "pos0": self.pos0,
@@ -412,6 +729,8 @@ class StreamingKVBrain:
                 "bc_text": bc_text,
                 "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            out.update(extra_meta)
+            return out
 
     def turn_generate_backchannel(self, avoid_words: Optional[List[str]] = None) -> Dict[str, Any]:
         """Generate a 1-word context-appropriate backchannel directly from current seq_id=self._seq_main KV, then rollback."""
@@ -511,6 +830,8 @@ class StreamingKVBrain:
                     closed_quote = True
                     break
                 piece = self.driver.token_to_piece(tid)
+                if "<tool_call" in piece or "<" in piece and "<tool" in ("".join(pieces) + piece):
+                    break
                 if self.profile.quote_close and self.profile.quote_close in piece:
                     before_q = piece.split(self.profile.quote_close, 1)[0]
                     if before_q:
@@ -538,7 +859,7 @@ class StreamingKVBrain:
 
     def turn_cancel(self) -> Dict[str, Any]:
         with self._lock:
-            self.driver.audio_end(self._seq_main)
+            self._feeder.end_turn(self._seq_main)
             if self.turn_audio_open:
                 self.driver.seq_rm(self._seq_main, self.pos0_turn_start, -1)
                 self.pos0 = self.pos0_turn_start
@@ -559,8 +880,12 @@ class StreamingKVBrain:
         s_tag_char = self.profile.turn_tag_chars[2]
 
         with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
             self._speak_abort_event.clear()
-            self.driver.audio_end(self._seq_main)
+            user_turn_text = self._feeder.last_text(self._seq_main) or "（ユーザー発話）"
+            self._feeder.end_turn(self._seq_main)
             if not self.turn_audio_open:
                 yield {"event": "done", "text": "", "ttft_ms": 0.0}
                 return
@@ -601,7 +926,7 @@ class StreamingKVBrain:
                 )
                 self.pos0_turn_start = self.pos0
                 if prefill_text.strip():
-                    self.turn_history.append(("（ユーザー発話）", prefill_text.strip()))
+                    self.turn_history.append((user_turn_text, prefill_text.strip()))
                     if len(self.turn_history) > 16:
                         self.turn_history = self.turn_history[-16:]
                 yield {"event": "done", "text": "", "ttft_ms": 0.0, "pos0": self.pos0}
@@ -610,12 +935,14 @@ class StreamingKVBrain:
             next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
 
         filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        tc_interceptor = _ToolCallStreamInterceptor()
         first_tok_ms: Optional[float] = None
         emitted_parts: List[str] = []
+        tool_calls_emitted: List[Dict[str, Any]] = []
         aborted = False
 
         for _ in range(max_tokens):
-            if self._speak_abort_event.is_set():
+            if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                 aborted = True
                 break
             tid = next_tid
@@ -624,7 +951,115 @@ class StreamingKVBrain:
             piece = self.driver.token_to_piece(tid)
 
             with self._lock:
-                if self._speak_abort_event.is_set():
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                    aborted = True
+                    break
+                self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
+                next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+            out_text, should_stop = filt.feed(piece)
+            if out_text:
+                spoken_chunk, new_calls = tc_interceptor.feed(out_text)
+                if spoken_chunk:
+                    if first_tok_ms is None:
+                        first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    emitted_parts.append(spoken_chunk)
+                    yield {"event": "token", "text": spoken_chunk, "ttft_ms": first_tok_ms}
+                for tc in new_calls:
+                    tool_calls_emitted.append(tc)
+                    yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+                    should_stop = True
+            if should_stop:
+                break
+
+        rem_spoken, rem_calls = tc_interceptor.flush()
+        if rem_spoken and not aborted:
+            if first_tok_ms is None:
+                first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            emitted_parts.append(rem_spoken)
+            yield {"event": "token", "text": rem_spoken, "ttft_ms": first_tok_ms}
+        for tc in rem_calls:
+            tool_calls_emitted.append(tc)
+            yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+
+        full_emitted = (prefill_text + "".join(emitted_parts)).strip()
+        with self._lock:
+            if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
+                self.pos0 = self.driver.decode_tokens(
+                    self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                )
+                self.pos0_turn_start = self.pos0
+                if full_emitted:
+                    self.turn_history.append((user_turn_text, full_emitted))
+                    if len(self.turn_history) > 16:
+                        self.turn_history = self.turn_history[-16:]
+                self._ensure_kv_headroom(needed=512)
+            pos0_snap = self.pos0
+        yield {
+            "event": "done",
+            "text": "".join(emitted_parts).strip(),
+            "tool_calls": tool_calls_emitted,
+            "ttft_ms": first_tok_ms or 0.0,
+            "pos0": pos0_snap,
+            "aborted": aborted,
+        }
+
+    def turn_tool_result_stream(
+        self,
+        tool_name: str,
+        result_json: str,
+        max_tokens: int = 160,
+        temperature: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Inject a completed tool result into seq_id=0 KV and stream the spoken report."""
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
+            self._speak_abort_event.clear()
+            self._ensure_kv_headroom(needed=384)
+            if self.turn_audio_open:
+                self._feeder.end_turn(self._seq_main)
+                self.driver.seq_rm(self._seq_main, self.pos0_turn_start, -1)
+                self.pos0 = self.pos0_turn_start
+                self.turn_audio_open = False
+
+            self.pos0_ai_start = self.pos0
+            tool_msg = (
+                f"[ツール実行結果: {tool_name}]\n{result_json}\n"
+                f"この結果をもとに、話し言葉で分かりやすく簡潔にユーザーへ報告してください。"
+                f"（<tool_call> は出力しないでください）"
+            )
+            prompt_str = (
+                self.profile.format_user_text_turn(tool_msg)
+                + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                + f"{self.profile.probe_open_bracket}{s_tag_char}{self.profile.probe_close_bracket}{self.profile.quote_open}"
+            )
+            toks = self.driver.tokenize(prompt_str, add_special=False, parse_special=True)
+            self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=True)
+            next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+        aborted = False
+
+        for _ in range(max_tokens):
+            if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                aborted = True
+                break
+            tid = next_tid
+            if self.driver.is_eog(tid):
+                break
+            piece = self.driver.token_to_piece(tid)
+
+            with self._lock:
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
                     aborted = True
                     break
                 self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
@@ -639,22 +1074,22 @@ class StreamingKVBrain:
             if should_stop:
                 break
 
-        full_emitted = (prefill_text + "".join(emitted_parts)).strip()
+        full_emitted = "".join(emitted_parts).strip()
         with self._lock:
-            if not aborted and not self._speak_abort_event.is_set():
+            if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
                 self.pos0 = self.driver.decode_tokens(
                     self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
                 )
                 self.pos0_turn_start = self.pos0
                 if full_emitted:
-                    self.turn_history.append(("（ユーザー発話）", full_emitted))
+                    self.turn_history.append((f"[ツール結果: {tool_name}]", full_emitted))
                     if len(self.turn_history) > 16:
                         self.turn_history = self.turn_history[-16:]
                 self._ensure_kv_headroom(needed=512)
             pos0_snap = self.pos0
         yield {
             "event": "done",
-            "text": "".join(emitted_parts).strip(),
+            "text": full_emitted,
             "ttft_ms": first_tok_ms or 0.0,
             "pos0": pos0_snap,
             "aborted": aborted,
@@ -681,7 +1116,7 @@ class StreamingKVBrain:
                 self.driver.seq_rm(self._seq_main, self.pos0_ai_start, -1)
                 self.pos0 = self.pos0_ai_start
                 self.turn_audio_open = False
-                self.driver.audio_end(self._seq_main)
+                self._feeder.end_turn(self._seq_main)
 
                 if act == "YIELD":
                     interrupted_body = (
@@ -738,20 +1173,24 @@ class StreamingKVBrain:
     def overlap_begin(self, ai_spoken: str, ai_remaining: str) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
-            self.driver.audio_end(self._seq_ovl)
+            self._feeder.end_turn(self._seq_ovl)
             self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
             self.pos1 = self.pos1_sys
 
-            open_prefix = self.profile.overlap_audio_open(
-                ai_spoken=ai_spoken,
-                ai_remaining=ai_remaining,
-                supports_audio_stream=self.support_stream,
+            open_prefix = (
+                self.profile.overlap_text_open(ai_spoken=ai_spoken, ai_remaining=ai_remaining)
+                if self.is_text_only
+                else self.profile.overlap_audio_open(
+                    ai_spoken=ai_spoken,
+                    ai_remaining=ai_remaining,
+                    supports_audio_stream=self.support_stream,
+                )
             )
-            self.pos1 = self.driver.audio_begin(
+            self.pos1 = self._feeder.begin_turn(
                 seq_id=self._seq_ovl,
                 start_pos=self.pos1,
                 step_ms=self.step_ms,
-                audio_open_prefix=open_prefix,
+                open_prefix=open_prefix,
             )
             self.overlap_active = True
             return {
@@ -760,23 +1199,30 @@ class StreamingKVBrain:
                 "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-    def overlap_push_probe(self, pcm_f32_bytes: bytes) -> Dict[str, Any]:
+    def overlap_push_probe(
+        self,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
             if not self.overlap_active:
                 return {"probed": False, "error": "overlap_not_active"}
 
-            self.pos1, n_rows = self.driver.audio_push_and_sync(
+            self.pos1, n_rows, extra_meta = self._feeder.push_and_sync(
                 seq_id=self._seq_ovl,
-                pcm_f32_bytes=pcm_f32_bytes,
                 current_pos=self.pos1,
+                pcm_f32_bytes=pcm_f32_bytes,
+                text=text,
             )
             if n_rows <= 0:
-                return {
+                res_empty: Dict[str, Any] = {
                     "probed": False,
                     "n_rows": int(n_rows),
                     "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
+                res_empty.update(extra_meta)
+                return res_empty
 
             pos1_before_probe = self.pos1
             self.driver.decode_tokens(self.probe_tokens, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
@@ -796,7 +1242,7 @@ class StreamingKVBrain:
             self.driver.seq_rm(self._seq_ovl, pos1_before_probe, -1)
             self.pos1 = pos1_before_probe
 
-            return {
+            out: Dict[str, Any] = {
                 "probed": True,
                 "n_rows": int(n_rows),
                 "p_c": round(probs["C"], 4),
@@ -807,6 +1253,8 @@ class StreamingKVBrain:
                 "action": action,
                 "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            out.update(extra_meta)
+            return out
 
     def overlap_steer_stream(
         self,
@@ -821,7 +1269,7 @@ class StreamingKVBrain:
         self._speak_abort_event.set()
         with self._lock:
             self._steer_abort_event.clear()
-            self.driver.audio_end(self._seq_ovl)
+            self._feeder.end_turn(self._seq_ovl)
             if not self.overlap_active:
                 yield {"event": "done", "text": "", "ttft_ms": 0.0}
                 return
@@ -877,7 +1325,7 @@ class StreamingKVBrain:
     def overlap_end(self) -> Dict[str, Any]:
         self._steer_abort_event.set()
         with self._lock:
-            self.driver.audio_end(self._seq_ovl)
+            self._feeder.end_turn(self._seq_ovl)
             self.overlap_active = False
             self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
             self.pos1 = self.pos1_sys
@@ -887,8 +1335,8 @@ class StreamingKVBrain:
         self._speak_abort_event.set()
         self._steer_abort_event.set()
         with self._lock:
-            self.driver.audio_end(self._seq_main)
-            self.driver.audio_end(self._seq_ovl)
+            self._feeder.end_turn(self._seq_main)
+            self._feeder.end_turn(self._seq_ovl)
             if self._owns_driver:
                 self.driver.close()
 
@@ -967,15 +1415,17 @@ class _StreamingKVHandler(BaseHTTPRequestHandler):
                 res = brain.reset_session(
                     persona_prompt=body.get("persona_prompt"),
                     step_ms=body.get("step_ms"),
+                    tools=body.get("tools"),
                 )
                 self._send_json(res)
                 return
 
             if self.path == "/v1/duplex/turn/push_probe":
-                pcm_b = base64.b64decode(body.get("pcm_f32_b64", ""))
+                pcm_b = base64.b64decode(body.get("pcm_f32_b64", "")) if body.get("pcm_f32_b64") else b""
                 res = brain.turn_push_probe(
                     pcm_f32_bytes=pcm_b,
                     generate_bc=bool(body.get("generate_bc", False)),
+                    text=body.get("text"),
                 )
                 self._send_json(res)
                 return
@@ -1020,6 +1470,17 @@ class _StreamingKVHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if self.path == "/v1/duplex/turn/tool_result_stream":
+                self._send_sse(
+                    brain.turn_tool_result_stream(
+                        tool_name=str(body.get("tool_name", "")),
+                        result_json=str(body.get("result_json", "{}")),
+                        max_tokens=int(body.get("max_tokens", 160)),
+                        temperature=body.get("temperature"),
+                    )
+                )
+                return
+
             if self.path == "/v1/duplex/overlap/begin":
                 res = brain.overlap_begin(
                     ai_spoken=str(body.get("ai_spoken", "")),
@@ -1029,8 +1490,8 @@ class _StreamingKVHandler(BaseHTTPRequestHandler):
                 return
 
             if self.path == "/v1/duplex/overlap/push_probe":
-                pcm_b = base64.b64decode(body.get("pcm_f32_b64", ""))
-                self._send_json(brain.overlap_push_probe(pcm_b))
+                pcm_b = base64.b64decode(body.get("pcm_f32_b64", "")) if body.get("pcm_f32_b64") else b""
+                self._send_json(brain.overlap_push_probe(pcm_b, text=body.get("text")))
                 return
 
             if self.path == "/v1/duplex/overlap/steer_stream":
@@ -1058,6 +1519,8 @@ def main() -> None:
     ap.add_argument("--model-size", choices=["4B", "12B"], default="4B")
     ap.add_argument("--model", default="")
     ap.add_argument("--mmproj", default="")
+    ap.add_argument("--text-only", action="store_true", help="Force TEXT_ONLY mode (do not load mmproj)")
+    ap.add_argument("--asr-model-dir", default="", help="Optional SenseVoice ONNX model dir for TEXT_ONLY mode")
     ap.add_argument("--llama-dir", default=DEFAULT_LLAMA_DIR)
     ap.add_argument("--n-ctx", type=int, default=6144)
     ap.add_argument("--profile", default="auto", help="Model profile: auto, gemma4, qwen_omni, ultravox, generic_chatml")
@@ -1068,7 +1531,15 @@ def main() -> None:
     args = ap.parse_args()
 
     model_path = args.model or (DEFAULT_MODEL_12B if args.model_size == "12B" else DEFAULT_MODEL_4B)
-    mmproj_path = args.mmproj or (DEFAULT_MMPROJ_12B if args.model_size == "12B" else DEFAULT_MMPROJ_4B)
+    if args.text_only:
+        mmproj_path = ""
+    elif args.mmproj:
+        mmproj_path = args.mmproj
+    elif args.model:
+        # Custom --model passed without --mmproj -> auto-enter TEXT_ONLY mode
+        mmproj_path = ""
+    else:
+        mmproj_path = DEFAULT_MMPROJ_12B if args.model_size == "12B" else DEFAULT_MMPROJ_4B
 
     brain = StreamingKVBrain(
         model_path=model_path,
@@ -1080,6 +1551,7 @@ def main() -> None:
         profile_json_path=args.profile_json,
         shim_path=args.shim_path,
         prefer_c_shim=not args.no_c_shim,
+        asr_model_dir=args.asr_model_dir,
     )
     server = _StreamingKVHTTPServer((args.host, args.port), _StreamingKVHandler, brain)
     print(f"[StreamingKVServer] listening on http://{args.host}:{args.port}", flush=True)

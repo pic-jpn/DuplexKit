@@ -55,7 +55,7 @@ class DuplexKitConfig:
     backchannel_cooldown_frames: int = 28  # 相槌の最小間隔 (2.24秒: 自然な傾聴テンポを維持)
     backchannel_min_new_chars: int = 5  # 新規発話が5文字以上進んだ節に対してステージング判定
     backchannel_spec_max_stale_frames: int = 40  # 3.20秒以上前の古いステージング候補は破棄
-    backchannel_gain: float = 0.48  # 話し手の声を邪魔せずしっかり存在感が伝わる傾聴音量
+    backchannel_gain: float = 0.72  # 話し手の声を邪魔せず芯のある自然な傾聴音量
     backchannel_max_duration_sec: float = 1.65  # 豊かな相槌表現（「あ〜、確かに…」等）の語尾切れを防ぐ最大尺上限
     backchannel_soft_duck_gain: float = 0.74  # ユーザー発話再開時の穏やかなソフトダッキング音量倍率 (ブツ切り感防止)
     prosody_recent_window_sec: float = 2.8  # 長話中のリアルタイム韻律解析に使う直近窓長 (秒)

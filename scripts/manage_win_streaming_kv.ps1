@@ -4,6 +4,11 @@ param(
     [int]$Port = 8080,
     [ValidateSet("4B", "12B")]
     [string]$ModelSize = "4B",
+    [string]$Model = "",
+    [string]$Mmproj = "",
+    [switch]$TextOnly = $false,
+    [string]$AsrModelDir = "",
+    [string]$Profile = "auto",
     [int]$CtxSize = 6144
 )
 
@@ -61,21 +66,45 @@ if (Test-StreamingKVHealth) {
 Stop-PortServer
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$venvPy = Join-Path $logDir ".venv-web\Scripts\python.exe"
+$pyExe = if (Test-Path $venvPy) { $venvPy } else { "python" }
+
 $pyArgs = @(
     "`"$serverPy`"",
     "--host", "127.0.0.1",
     "--port", "$Port",
     "--model-size", $ModelSize,
-    "--n-ctx", "$CtxSize"
+    "--n-ctx", "$CtxSize",
+    "--profile", $Profile
 )
+if (-not [string]::IsNullOrWhiteSpace($Model)) {
+    $pyArgs += @("--model", "`"$Model`"")
+}
+if (-not [string]::IsNullOrWhiteSpace($Mmproj)) {
+    $pyArgs += @("--mmproj", "`"$Mmproj`"")
+}
+if ($TextOnly) {
+    $pyArgs += "--text-only"
+}
+if (-not [string]::IsNullOrWhiteSpace($AsrModelDir)) {
+    $pyArgs += @("--asr-model-dir", "`"$AsrModelDir`"")
+}
 
-Start-Process -FilePath "python" -ArgumentList $pyArgs -WindowStyle Hidden -RedirectStandardOutput $logOut -RedirectStandardError $logErr | Out-Null
+$env:KMP_DUPLICATE_LIB_OK = "TRUE"
+$env:PYTHONPATH = $rootDir
+Start-Process -FilePath $pyExe -ArgumentList $pyArgs -WindowStyle Hidden -RedirectStandardOutput $logOut -RedirectStandardError $logErr | Out-Null
 
 $ready = $false
+$healthInfo = $null
 for ($i = 0; $i -lt 90; $i++) {
-    if (Test-StreamingKVHealth) {
-        $ready = $true
-        break
+    try {
+        $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
+        if ($resp.status -eq "ok" -and $resp.mode -eq "streaming_kv") {
+            $ready = $true
+            $healthInfo = $resp
+            break
+        }
+    } catch {
     }
     Start-Sleep -Milliseconds 500
 }
@@ -85,4 +114,5 @@ if (-not $ready) {
     throw "streaming_kv_server failed to become healthy on port $Port.`n$errTail"
 }
 
-Write-Output "streaming_kv_server ready on http://127.0.0.1:$Port (Gemma 4 $ModelSize)"
+$modeInfo = if ($healthInfo) { "model=$($healthInfo.model_name) profile=$($healthInfo.profile) input_mode=$($healthInfo.input_mode)" } else { "Gemma 4 $ModelSize" }
+Write-Output "streaming_kv_server ready on http://127.0.0.1:$Port ($modeInfo)"

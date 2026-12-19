@@ -30,6 +30,22 @@ LLAMA_TOKEN_NULL = -1
 DUPLEX_KV_SHIM_API_VERSION = 1
 
 
+class KVInputMode:
+    """Capability-detected input modality mode (no model-name hardcoding)."""
+
+    TEXT_ONLY = "text_only"        # C enum 0: no mmproj or non-audio mmproj (Streaming ASR -> Text KV)
+    AUDIO_BATCH = "audio_batch"    # C enum 1: audio mmproj, non-streaming (PCM accumulate + re-encode)
+    AUDIO_STREAM = "audio_stream"  # C enum 2: audio mmproj, stateful streaming (e.g. Gemma 4)
+
+    @classmethod
+    def from_c_enum(cls, code: int) -> str:
+        if code == 2:
+            return cls.AUDIO_STREAM
+        if code == 1:
+            return cls.AUDIO_BATCH
+        return cls.TEXT_ONLY
+
+
 @dataclass(frozen=True)
 class KVModelCapabilities:
     sample_rate: int
@@ -42,6 +58,12 @@ class KVModelCapabilities:
     chat_template: str
     default_media_marker: str
     driver_name: str
+    input_mode: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.input_mode:
+            derived = KVInputMode.AUDIO_STREAM if self.supports_audio_stream else KVInputMode.AUDIO_BATCH
+            object.__setattr__(self, "input_mode", derived)
 
 
 class BaseKVDriver(ABC):
@@ -120,6 +142,79 @@ class BaseKVDriver(ABC):
     @abstractmethod
     def audio_end(self, seq_id: int) -> None:
         raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Incremental Text Turn API (TEXT_ONLY mode / Streaming ASR -> Text KV)
+    # Default pure-Python LCP implementation works on any driver/mock;
+    # CShimKVDriver overrides this with native duplex_kv_text_* calls.
+    # ------------------------------------------------------------------
+    def _ensure_py_text_states(self) -> Dict[int, Dict[str, object]]:
+        states = getattr(self, "_py_text_states", None)
+        if states is None:
+            states = {}
+            setattr(self, "_py_text_states", states)
+        return states
+
+    def text_begin(
+        self,
+        seq_id: int,
+        start_pos: int,
+        text_open_prefix: str = "",
+    ) -> int:
+        cur_pos = int(start_pos)
+        if text_open_prefix:
+            toks = self.tokenize(text_open_prefix, add_special=False, parse_special=True)
+            if toks:
+                cur_pos = self.decode_tokens(toks, cur_pos, seq_id=seq_id, need_last_logit=False)
+        self._ensure_py_text_states()[int(seq_id)] = {
+            "active": True,
+            "start_pos": int(start_pos),
+            "body_start_pos": cur_pos,
+            "tokens": [],
+        }
+        return cur_pos
+
+    def text_sync(
+        self,
+        seq_id: int,
+        text: str,
+        current_pos: int,
+    ) -> Tuple[int, int, int]:
+        """Returns (new_pos, n_reused, n_decoded) using LCP diff rollback."""
+        st = self._ensure_py_text_states().get(int(seq_id))
+        if not st or not st.get("active"):
+            raise RuntimeError(f"text_sync called without active text turn (seq={seq_id})")
+
+        prev_tokens: List[int] = st["tokens"]  # type: ignore[assignment]
+        body_start_pos: int = int(st["body_start_pos"])  # type: ignore[arg-type]
+        new_tokens = self.tokenize(text, add_special=False, parse_special=False) if text else []
+
+        lcp = 0
+        max_common = min(len(prev_tokens), len(new_tokens))
+        while lcp < max_common and prev_tokens[lcp] == new_tokens[lcp]:
+            lcp += 1
+
+        keep_end_pos = body_start_pos + lcp
+        if lcp == len(prev_tokens) and lcp == len(new_tokens) and int(current_pos) == keep_end_pos:
+            return int(current_pos), lcp, 0
+
+        if int(current_pos) > keep_end_pos:
+            if not self.seq_rm(seq_id, keep_end_pos, -1):
+                raise RuntimeError(f"text_sync partial KV rollback failed (seq={seq_id}, keep_end_pos={keep_end_pos})")
+
+        tail = new_tokens[lcp:]
+        new_pos = keep_end_pos
+        if tail:
+            new_pos = self.decode_tokens(tail, keep_end_pos, seq_id=seq_id, need_last_logit=False)
+
+        st["tokens"] = new_tokens
+        return new_pos, lcp, len(tail)
+
+    def text_end(self, seq_id: int) -> None:
+        st = self._ensure_py_text_states().get(int(seq_id))
+        if st:
+            st["active"] = False
+            st["tokens"] = []
 
     def warmup_audio(self, step_ms: int = 400) -> None:
         return
@@ -207,9 +302,10 @@ class CShimKVDriver(BaseKVDriver):
             )
 
         err_buf = ctypes.create_string_buffer(512)
+        mmproj_bytes = mmproj_path.encode("utf-8") if mmproj_path else b""
         self._h = self._lib.duplex_kv_create(
             model_path.encode("utf-8"),
-            mmproj_path.encode("utf-8"),
+            mmproj_bytes,
             llama_dir.encode("utf-8") if llama_dir else b"",
             int(n_ctx),
             int(n_seq_max),
@@ -224,9 +320,17 @@ class CShimKVDriver(BaseKVDriver):
                 f"duplex_kv_create failed: {err_buf.value.decode('utf-8', 'replace')}"
             )
 
+        supports_stream = bool(self._lib.duplex_kv_supports_audio_stream(self._h))
+        if self._has_input_mode_api:
+            input_mode = KVInputMode.from_c_enum(int(self._lib.duplex_kv_get_input_mode(self._h)))
+        else:
+            input_mode = KVInputMode.AUDIO_STREAM if supports_stream else (
+                KVInputMode.AUDIO_BATCH if mmproj_path else KVInputMode.TEXT_ONLY
+            )
+
         self._caps = KVModelCapabilities(
             sample_rate=int(self._lib.duplex_kv_get_sample_rate(self._h)),
-            supports_audio_stream=bool(self._lib.duplex_kv_supports_audio_stream(self._h)),
+            supports_audio_stream=supports_stream,
             supports_partial_rollback=bool(self._lib.duplex_kv_supports_partial_rollback(self._h)),
             n_vocab=int(self._lib.duplex_kv_get_n_vocab(self._h)),
             n_embd=int(self._lib.duplex_kv_get_n_embd(self._h)),
@@ -235,6 +339,7 @@ class CShimKVDriver(BaseKVDriver):
             chat_template=self._get_meta_str("tokenizer.chat_template", buf_size=16384),
             default_media_marker=self._get_default_media_marker(),
             driver_name="c_shim",
+            input_mode=input_mode,
         )
 
     def _bind(self) -> None:
@@ -310,6 +415,28 @@ class CShimKVDriver(BaseKVDriver):
         S.duplex_kv_audio_push_and_sync.restype = ctypes.c_int32
         S.duplex_kv_audio_end.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         S.duplex_kv_audio_end.restype = None
+
+        self._has_input_mode_api = hasattr(S, "duplex_kv_get_input_mode")
+        if self._has_input_mode_api:
+            S.duplex_kv_get_input_mode.argtypes = [ctypes.c_void_p]
+            S.duplex_kv_get_input_mode.restype = ctypes.c_int32
+
+        self._has_text_sync_api = hasattr(S, "duplex_kv_text_sync")
+        if self._has_text_sync_api:
+            S.duplex_kv_text_begin.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p]
+            S.duplex_kv_text_begin.restype = ctypes.c_int32
+            S.duplex_kv_text_sync.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+            ]
+            S.duplex_kv_text_sync.restype = ctypes.c_int32
+            S.duplex_kv_text_end.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            S.duplex_kv_text_end.restype = None
 
     def _get_meta_str(self, key: str, buf_size: int = 512) -> str:
         buf = ctypes.create_string_buffer(buf_size)
@@ -438,6 +565,55 @@ class CShimKVDriver(BaseKVDriver):
 
     def audio_end(self, seq_id: int) -> None:
         self._lib.duplex_kv_audio_end(self._h, int(seq_id))
+
+    def text_begin(
+        self,
+        seq_id: int,
+        start_pos: int,
+        text_open_prefix: str = "",
+    ) -> int:
+        if not self._has_text_sync_api:
+            return super().text_begin(seq_id, start_pos, text_open_prefix=text_open_prefix)
+        new_pos = int(
+            self._lib.duplex_kv_text_begin(
+                self._h, int(seq_id), int(start_pos), text_open_prefix.encode("utf-8")
+            )
+        )
+        if new_pos < 0:
+            raise RuntimeError(f"duplex_kv_text_begin failed (seq={seq_id}, rc={new_pos})")
+        return new_pos
+
+    def text_sync(
+        self,
+        seq_id: int,
+        text: str,
+        current_pos: int,
+    ) -> Tuple[int, int, int]:
+        if not self._has_text_sync_api:
+            return super().text_sync(seq_id, text, current_pos)
+        b = text.encode("utf-8") if text else b""
+        out_reused = ctypes.c_int32(0)
+        out_decoded = ctypes.c_int32(0)
+        new_pos = int(
+            self._lib.duplex_kv_text_sync(
+                self._h,
+                int(seq_id),
+                b,
+                len(b),
+                int(current_pos),
+                ctypes.byref(out_reused),
+                ctypes.byref(out_decoded),
+            )
+        )
+        if new_pos < 0:
+            raise RuntimeError(f"duplex_kv_text_sync failed (seq={seq_id}, rc={new_pos})")
+        return new_pos, int(out_reused.value), int(out_decoded.value)
+
+    def text_end(self, seq_id: int) -> None:
+        if not self._has_text_sync_api:
+            super().text_end(seq_id)
+            return
+        self._lib.duplex_kv_text_end(self._h, int(seq_id))
 
     def close(self) -> None:
         if getattr(self, "_h", None):
@@ -647,16 +823,32 @@ class DirectCtypesKVDriver(BaseKVDriver):
         mcparams = self.mtmd.mtmd_context_params_default()
         mcparams.use_gpu = True
         mcparams.warmup = True
-        mcparams.print_timings = False
-        self.mctx = self.mtmd.mtmd_init_from_file(mmproj_path.encode("utf-8"), self.model, mcparams)
-        if not self.mctx:
-            raise RuntimeError(f"Failed to load mmproj: {mmproj_path}")
+        if mmproj_path:
+            mcparams.print_timings = False
+            self.mctx = self.mtmd.mtmd_init_from_file(mmproj_path.encode("utf-8"), self.model, mcparams)
+            if not self.mctx:
+                raise RuntimeError(f"Failed to load mmproj: {mmproj_path}")
 
-        self.sample_rate = int(self.mtmd.mtmd_get_audio_sample_rate(self.mctx)) or 16000
-        self.support_stream = bool(
-            hasattr(self.mtmd, "mtmd_support_audio_stream")
-            and self.mtmd.mtmd_support_audio_stream(self.mctx)
-        )
+            has_audio = True
+            if hasattr(self.mtmd, "mtmd_support_audio"):
+                has_audio = bool(self.mtmd.mtmd_support_audio(self.mctx))
+
+            if has_audio:
+                self.sample_rate = int(self.mtmd.mtmd_get_audio_sample_rate(self.mctx)) or 16000
+                self.support_stream = bool(
+                    hasattr(self.mtmd, "mtmd_support_audio_stream")
+                    and self.mtmd.mtmd_support_audio_stream(self.mctx)
+                )
+                input_mode = KVInputMode.AUDIO_STREAM if self.support_stream else KVInputMode.AUDIO_BATCH
+            else:
+                self.sample_rate = 16000
+                self.support_stream = False
+                input_mode = KVInputMode.TEXT_ONLY
+        else:
+            self.mctx = None
+            self.sample_rate = 16000
+            self.support_stream = False
+            input_mode = KVInputMode.TEXT_ONLY
 
         self._sampler_ptr: Optional[int] = None
         self._sampler_key: Optional[Tuple[float, int]] = None
@@ -673,6 +865,7 @@ class DirectCtypesKVDriver(BaseKVDriver):
             chat_template=self._get_meta_str("tokenizer.chat_template", buf_size=16384),
             default_media_marker=self._get_default_media_marker(),
             driver_name="direct_ctypes",
+            input_mode=input_mode,
         )
 
     def _bind(self) -> None:
@@ -756,6 +949,9 @@ class DirectCtypesKVDriver(BaseKVDriver):
         if hasattr(M, "mtmd_default_marker"):
             M.mtmd_default_marker.argtypes = []
             M.mtmd_default_marker.restype = ctypes.c_char_p
+        if hasattr(M, "mtmd_support_audio"):
+            M.mtmd_support_audio.argtypes = [ctypes.c_void_p]
+            M.mtmd_support_audio.restype = ctypes.c_bool
         if hasattr(M, "mtmd_support_audio_stream"):
             M.mtmd_support_audio_stream.argtypes = [ctypes.c_void_p]
             M.mtmd_support_audio_stream.restype = ctypes.c_bool

@@ -30,17 +30,9 @@ from duplex_kit import (
     StreamingKVDuplexEngine,
     DuplexKitConfig,
 )
+from duplex_kit.runtime.weather_tool import register_default_weather_tool
 from duplex_kit.tts.zero_shot_tts import SpeechCppZeroShotTTSBackend
 
-
-def get_weather_tool(location: str = "東京") -> Dict[str, Any]:
-    """軽量サンプル外部ツール（天気取得）."""
-    return {
-        "location": str(location or "東京"),
-        "weather": "晴れ",
-        "temperature_c": 22,
-        "humidity_pct": 48,
-    }
 
 SPEAKER_PRESETS = [
     {
@@ -309,6 +301,7 @@ class FullDuplexWebServer:
                         or step_res.backchannel_text
                         or step_res.user_backchannel_text
                         or step_res.recognized_user_text
+                        or getattr(step_res, "user_asr_partial", None)
                         or step_res.dispatched_tool_call
                         or new_latency is not None
                         or is_dt
@@ -333,6 +326,7 @@ class FullDuplexWebServer:
                             "user_backchannel_text": step_res.user_backchannel_text,
                             "double_talk": bool(is_dt),
                             "recognized_user_text": step_res.recognized_user_text,
+                            "user_asr_partial": getattr(step_res, "user_asr_partial", None),
                             "user_paralinguistics": (
                                 step_res.user_paralinguistics.to_prompt_tag()
                                 if step_res.user_paralinguistics
@@ -415,12 +409,7 @@ def main() -> None:
             flush=True,
         )
         engine = NativeAudioDuplexEngine(config=config)
-    engine.tool_executor.register_tool(
-        name="get_weather",
-        description="指定都市の天気予報を取得する",
-        parameters={"type": "object", "properties": {"location": {"type": "string"}}},
-        handler=get_weather_tool,
-    )
+    register_default_weather_tool(engine.tool_executor)
 
     server = FullDuplexWebServer(
         engine=engine,

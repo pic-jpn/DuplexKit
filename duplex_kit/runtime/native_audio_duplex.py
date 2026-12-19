@@ -1111,6 +1111,7 @@ class NativeFrameStepResult:
     backchannel_text: Optional[str] = None
     user_backchannel_text: Optional[str] = None
     recognized_user_text: Optional[str] = None
+    user_asr_partial: Optional[str] = None
     user_paralinguistics: Optional[Any] = None
     ai_style_directive: Optional[SpeechStyleDirective] = None
     dispatched_tool_call: Optional[str] = None
