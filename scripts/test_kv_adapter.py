@@ -18,7 +18,7 @@ from typing import Dict, List, Tuple
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
 
-from duplex_kit.llm.kv_driver import BaseKVDriver, KVModelCapabilities
+from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, KVModelCapabilities
 from duplex_kit.llm.kv_profiles import (
     ModelKVProfile,
     ThoughtStreamFilter,
@@ -41,6 +41,7 @@ class MockKVDriver(BaseKVDriver):
         supports_audio_stream: bool = True,
         supports_partial_rollback: bool = True,
         sample_sequence: List[str] | None = None,
+        input_mode: str = "",
     ):
         self._caps = KVModelCapabilities(
             sample_rate=16000,
@@ -53,6 +54,7 @@ class MockKVDriver(BaseKVDriver):
             chat_template=chat_template,
             default_media_marker="<__media__>",
             driver_name="mock_driver",
+            input_mode=input_mode,
         )
         self._tok2id: Dict[str, int] = {"<eog>": 1}
         self._id2tok: Dict[int, str] = {1: "<eog>"}
@@ -243,6 +245,59 @@ def test_inprocess_engine_calibration_propagation() -> None:
     session.close()
 
 
+def test_brain_text_only_mode_and_lcp_rollback() -> None:
+    """Verify TEXT_ONLY mode (Streaming ASR -> LCP incremental Text KV + Logit Probe)."""
+    d_txt = MockKVDriver(
+        architecture="llama",
+        model_name="sarashina2.2-3b-instruct",
+        chat_template="<|im_start|>user\n",
+        supports_audio_stream=False,
+        input_mode=KVInputMode.TEXT_ONLY,
+        sample_sequence=["いい天気ですね", "！", "」"],
+    )
+    asr_steps = iter(["きょうは", "今日はてんき", "今日は天気がいいね"])
+
+    def fake_asr(pcm_bytes: bytes, sr: int) -> str:
+        return next(asr_steps, "今日は天気がいいね")
+
+    brain = StreamingKVBrain(driver=d_txt, asr_transcribe_fn=fake_asr)
+    assert brain.input_mode == KVInputMode.TEXT_ONLY
+    assert brain.is_text_only
+    assert not brain.support_stream
+    assert len(d_txt.audio_begin_calls) == 0
+
+    pcm_chunk = struct.pack("<3840f", *([0.05] * 3840))
+
+    # Step 1: initial partial hypothesis ("きょうは") -> 0 reused, 4 decoded
+    r1 = brain.turn_push_probe(pcm_chunk)
+    assert r1["probed"] and r1["asr_text"] == "きょうは"
+    assert r1["n_reused"] == 0 and r1["n_decoded"] == 4
+
+    # Step 2: ASR revises hiragana -> kanji ("今日はてんき") -> LCP rollback & decode
+    r2 = brain.turn_push_probe(pcm_chunk)
+    assert r2["probed"] and r2["asr_text"] == "今日はてんき"
+    assert r2["n_reused"] == 0 and r2["n_decoded"] == 6
+
+    # Step 3: ASR extends ("今日は天気がいいね") -> reuses "今日は" (3 tokens) and decodes tail only!
+    r3 = brain.turn_push_probe(pcm_chunk)
+    assert r3["probed"] and r3["asr_text"] == "今日は天気がいいね"
+    assert r3["n_reused"] == 3 and r3["n_decoded"] == 6
+
+    # Speak stream and check actual user text was stored in turn_history
+    evs = list(brain.turn_speak_stream())
+    done_ev = [e for e in evs if e["event"] == "done"][0]
+    assert done_ev["text"] == "いい天気ですね！"
+    assert brain.turn_history[-1] == ("今日は天気がいいね", "いい天気ですね！")
+
+    # Direct text overlap path on seq_id=1
+    ov_b = brain.overlap_begin("春は桜が", "夏は花火が")
+    assert ov_b["ok"]
+    ov_p = brain.overlap_push_probe(text="ちょっと待って")
+    assert ov_p["probed"] and ov_p["action"] == "STEER" and ov_p["asr_text"] == "ちょっと待って"
+    ov_e = brain.overlap_end()
+    assert ov_e["ok"]
+
+
 def main() -> None:
     test_profile_detection_and_json_roundtrip()
     print("[PASS] test_profile_detection_and_json_roundtrip")
@@ -250,6 +305,8 @@ def main() -> None:
     print("[PASS] test_thought_stream_filter")
     test_brain_streaming_and_reencode_modes()
     print("[PASS] test_brain_streaming_and_reencode_modes")
+    test_brain_text_only_mode_and_lcp_rollback()
+    print("[PASS] test_brain_text_only_mode_and_lcp_rollback")
     test_inprocess_engine_calibration_propagation()
     print("[PASS] test_inprocess_engine_calibration_propagation")
     print("\nALL KV ADAPTER TESTS PASSED!")

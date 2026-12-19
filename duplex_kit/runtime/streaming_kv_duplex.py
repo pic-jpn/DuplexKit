@@ -422,12 +422,15 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.mic_target_rms = 0.075
         self.mic_max_gain = 6.0
         self.active_profile_name = "default"
+        self.active_input_mode = "audio_stream"
 
     def _apply_profile_calibration(self, info: Dict[str, Any]) -> None:
         if not isinstance(info, dict):
             return
         if info.get("profile"):
             self.active_profile_name = str(info["profile"])
+        if info.get("input_mode"):
+            self.active_input_mode = str(info["input_mode"])
         cal = info.get("calibration")
         if isinstance(cal, dict):
             if "speak_prob_threshold" in cal:

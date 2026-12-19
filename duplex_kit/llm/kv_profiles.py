@@ -87,6 +87,17 @@ class ModelKVProfile:
         # In re-encode mode, mtmd_tokenize inserts the model's audio tokens at default_media_marker
         return self.user_prefix
 
+    def user_text_open(self) -> str:
+        return self.user_prefix
+
+    def overlap_text_open(self, ai_spoken: str, ai_remaining: str) -> str:
+        return (
+            f"{self.user_prefix}"
+            f"[AI発声済み] {ai_spoken}\n"
+            f"[AI残り予定] {ai_remaining}\n"
+            f"[割り込みユーザー発話] "
+        )
+
     def overlap_audio_open(
         self,
         ai_spoken: str,
@@ -287,6 +298,25 @@ def _make_ultravox_profile() -> ModelKVProfile:
     )
 
 
+def _make_sarashina_profile() -> ModelKVProfile:
+    return ModelKVProfile(
+        name="sarashina",
+        system_prefix="<|system|>",
+        system_suffix="</s>",
+        user_prefix="<|user|>",
+        user_suffix="</s>",
+        assistant_prefix="<|assistant|>",
+        assistant_suffix="</s>",
+        audio_open_tag="",
+        audio_close_tag="",
+        thought_suppress_prefix="",
+        thought_open_markers=("<think>",),
+        thought_close_markers=("</think>",),
+        add_bos_on_system=True,
+        calibration=KVCalibrationConfig(),
+    )
+
+
 def _make_generic_chatml_profile() -> ModelKVProfile:
     return ModelKVProfile(
         name="generic_chatml",
@@ -310,6 +340,7 @@ BUILTIN_PROFILES = {
     "gemma4": _make_gemma4_profile,
     "qwen_omni": _make_qwen_omni_profile,
     "ultravox": _make_ultravox_profile,
+    "sarashina": _make_sarashina_profile,
     "generic_chatml": _make_generic_chatml_profile,
 }
 
@@ -327,6 +358,8 @@ def detect_profile_name(caps: KVModelCapabilities, model_path: str = "") -> str:
         return "qwen_omni"
     if "ultravox" in mname or "ultravox" in fname or "<|start_header_id|>" in tmpl:
         return "ultravox"
+    if "<|user|>" in tmpl and "<|assistant|>" in tmpl:
+        return "sarashina"
     if "<|im_start|>" in tmpl:
         return "generic_chatml"
     return "generic_chatml"

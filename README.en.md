@@ -18,7 +18,10 @@ The native C/C++ KV control layer is maintained in a separate repository: **[`du
 - **2-Track Full-Duplex Studio Web UI**:
   - **Step 1 — Setup Screen**: Configure speaker, reference voice WAV, persona prompt, AEC, and volume (persisted in `localStorage`).
   - **Step 2 — Full-Width Demo Studio**: Synchronized 20ms-resolution scrolling waveforms for User (top, cyan) and AI (bottom, indigo / emerald for backchannels) with live Double-Talk bands, Barge-in markers, and real-time streaming text.
-- **Model-Agnostic Adapter Layer**: Powered by [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp) (Layer 1) + `kv_profiles.py` (Layer 2), transparently supporting both causal streaming audio encoders (Mode 1, e.g., Gemma 4) and non-causal encoders (Mode 2, re-encode fallback).
+- **Capability-Driven 3-Mode Model-Agnostic Architecture**: Powered by [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp) (Layer 1) + `kv_profiles.py` (Layer 2), automatically switching modes at runtime with zero model-name hardcoding:
+  - **`AUDIO_STREAM`**: Causal streaming audio encoders (e.g., Gemma 4 E4B) feeding audio embeddings directly into KV.
+  - **`AUDIO_BATCH`**: Non-causal audio encoders via PCM accumulation + KV rollback re-encoding.
+  - **`TEXT_ONLY` (Streaming ASR -> Incremental Text KV)**: Turns **any text-only GGUF LLM** (e.g., Gemma 4 12B, Qwen3 8B) into a full-duplex voice agent using CPU `sherpa-onnx` SenseVoiceSmall INT8 + Longest Common Prefix (LCP) diff rollback.
 - **Low-Latency Zero-Shot TTS**: Integrates with [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) ([Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`) for ~30–110ms first-clause audio synthesis.
 - **Shared-Model Multi-Agent Mode**: Supports running two autonomous full-duplex AI agents on a **single** loaded GPU model via `n_seq_max=4` (`scripts/record_ai_to_ai_demo.py`).
 
@@ -79,8 +82,14 @@ For deeper design documentation, see [Architecture.md](Architecture.md).
 ### 2. Launch the Web UI (Windows)
 
 ```powershell
-# Launch full Streaming KV (Route-B) stack
+# 1. Native-Audio Streaming KV (Gemma 4 E4B + mmproj)
 powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV
+
+# 2. Any Text-Only GGUF LLM (TEXT_ONLY + CPU SenseVoice ASR)
+powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -Model "$env:LOCALAPPDATA\DuplexKit\models\Qwen3-8B-Q4_K_M.gguf"
+
+# 3. Gemma 4 12B (no audio encoder) in TEXT_ONLY + ASR mode
+powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -TextOnly -ModelSize 12B
 ```
 
 Open `http://127.0.0.1:8765` in your browser, configure your persona & voice on the Setup Screen, and proceed to the Full-Duplex Demo Studio.

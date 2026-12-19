@@ -146,3 +146,13 @@ AMD Radeon RX 9060 XT 環境（Windows ネイティブ ROCm `streaming_kv_server
 - **通常ターン応答**: `llm_ttft_ms` **`54.3〜67.2 ms`** / `tts_first_clause_ms` **`79.1〜108.1 ms`** / `total_ttfa_ms` **`282.9〜485.4 ms`**（語尾被せゼロ）
 - **途中休止・長話の相槌生成 (`gen_bc`)**: **`74〜98 ms`**（休止開始から約 `380〜450ms` で「間」に同期して放出）
 - **AI 発話中オーバーラップ制御**: 相槌（`CONTINUE`, `p_int=0.001`）は誤中断ゼロ、明確な制止（`HOLD 0.991 → YIELD 0.969`）は即停止、話題転換（`HOLD 0.885 → STEER 0.820`）は文節末でシームレス軌道修正。
+
+### 4.3 `TEXT_ONLY` モード（Streaming ASR → LCP 差分テキスト KV による全テキスト LLM 対応）
+`duplex.cpp` のケーパビリティ判定（`duplex_kv_get_input_mode()`）が `DUPLEX_KV_INPUT_TEXT_ONLY`（`mmproj` なし、または音声非対応 `mmproj`）を返した場合、`StreamingKVBrain` はモデル名ハードコードなしで自動的に `_TextTurnInputFeeder` へ切り替わります。
+
+- **LCP（最長共通プレフィックス）差分 KV 同期（`duplex_kv_text_sync`）**:
+  - 240ms ごとに CPU `sherpa-onnx` SenseVoiceSmall INT8（`duplex_kit/audio/sherpa_streaming_asr.py`）が仮認識テキストを出力し、前回 KV へ書き込んだトークン列との LCP を算出して変化した末尾以降だけを `seq_rm` → `decode_tokens` します。
+  - 発話中から KV プリフィルが完了しているため、従来のカスケード型（無音待ち → ASR → 全文プリフィル）とは異なり、音声ネイティブ版とほぼ同等の低遅延応答・休止同期相槌・`seq_id=1` オーバーラップ制御がそのまま動作します。
+- **実測評価（6 シナリオ / CPU SenseVoice + `speech.cpp` `sample_voice`）**:
+  - **`Gemma-4-12B-It` (`Q4_K_M`, 音声エンコーダ非搭載)**: 全 6 シナリオ完走（通常発話 LLM TTFT `93.4ms`、言い淀み・16 秒長話ともに早とちりゼロ＆相槌 2 回、発話中相槌 `CONTINUE` 誤中断ゼロ、制止 `YIELD` `p_int=1.0` で即停止）。
+  - **`Qwen3-8B` (`Q4_K_M`, `<think>` 自動抑制)**: 1 ステップ `60〜90ms` で軽快動作し、言い淀み待機・16 秒長話の 3 回相槌・発話中 `CONTINUE` / `YIELD` を高精度に実行。
