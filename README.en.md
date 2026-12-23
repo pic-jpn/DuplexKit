@@ -175,3 +175,9 @@ python -m ui --config config.toml
 | `/v1/duplex/config` | GET / POST | Inspect runtime parameters with descriptions, apply live, or save to `config.toml` |
 | `/v1/duplex/voices` | POST | Upload reference WAV for zero-shot voice cloning |
 | `/health` | GET | Health check |
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE), consistent with `duplex.cpp`.

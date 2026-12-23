@@ -175,3 +175,9 @@ python -m ui --config config.toml
 | `/v1/duplex/config` | GET / POST | ランタイム設定の取得（説明付き）・即時反映・`config.toml` 保存 |
 | `/v1/duplex/voices` | POST | ゼロショット音声クローン用 参照 WAV アップロード |
 | `/health` | GET | ヘルスチェック |
+
+---
+
+## ライセンス
+
+`duplex.cpp` と同じく [MIT License](LICENSE) のもとで公開されています。
