@@ -1,16 +1,14 @@
-from typing import Any, Callable, Optional, Tuple
+"""Real-time Sub-band NLMS Adaptive Echo Canceller and Full-Duplex Audio I/O wrapper."""
+
+from __future__ import annotations
+
+from typing import Any, Tuple
 import torch
 import torch.nn as nn
 
-from .engine import FrameStepResult, RealtimeFullDuplexEngine, SessionContext
-
 
 class AdaptiveEchoCanceller(nn.Module):
-    """
-    全二重 (Full-Duplex) 音声対話において、スピーカーから出力されたAI自身の声 (Far-end reference) が
-    マイク入力 (Near-end signal) に回り込むことで発生する自己発話ループ・誤割り込みを防止する
-    リアルタイム適応エコーキャンセラー (Sub-band / Frame-Block NLMS + Geigel Double-Talk Detector + NLP).
-    """
+    """Sub-band / Frame-Block NLMS + Geigel Double-Talk Detector + NLP echo canceller."""
 
     def __init__(
         self,
@@ -70,7 +68,6 @@ class AdaptiveEchoCanceller(nn.Module):
             d_sub = d_frame[b_idx]
             x_sub = x_frame[b_idx]
 
-            # ダブルバッファによるゼロアロケーションシフト
             self._far_end_scratch[1:].copy_(self.far_end_history[:-1])
             self._far_end_scratch[0].copy_(x_sub)
             self.far_end_history, self._far_end_scratch = self._far_end_scratch, self.far_end_history
@@ -84,7 +81,6 @@ class AdaptiveEchoCanceller(nn.Module):
             err_rms = float(torch.sqrt(torch.mean(err * err) + 1e-12).item())
 
             is_far_active = far_rms > 1e-3
-            # 肉声レベルの入力または予測エコーを大きく上回る入力は Double-Talk として保護し、声を潰さない
             is_dt = is_far_active and (
                 near_rms >= 0.018 or near_rms > self.double_talk_ratio * max(far_rms, yhat_rms)
             )
@@ -97,7 +93,6 @@ class AdaptiveEchoCanceller(nn.Module):
                     far_power = torch.sum(self.far_end_history * self.far_end_history) + 1e-6
                     grad = (self.mu / far_power) * err.unsqueeze(0) * self.far_end_history
                     self.filter_weights.add_(grad)
-                    # 適応フィルタが実際に相関エコーを減衰させている微小残留エコー時のみ NLP を適用 (ヘッドホン時は無減衰)
                     has_echo_corr = (yhat_rms > 0.15 * near_rms) and (err_rms < 0.88 * near_rms)
                     if has_echo_corr and err_rms < 0.016:
                         err = err * self.nlp_attenuation
@@ -108,45 +103,32 @@ class AdaptiveEchoCanceller(nn.Module):
 
 
 class LocalFullDuplexAudioIO:
-    """
-    `AdaptiveEchoCanceller` と `RealtimeFullDuplexEngine` を直結し、
-    80ms 周期でマイク入力波形とスピーカー出力波形を双方向処理するローカルI/Oマネージャ.
-    """
+    """Connects AdaptiveEchoCanceller to the full-duplex engine on the 80ms frame loop."""
 
-    def __init__(
-        self,
-        engine: RealtimeFullDuplexEngine,
-        enable_aec: bool = True,
-    ):
+    def __init__(self, engine: Any, enable_aec: bool = False):
         self.engine = engine
         self.enable_aec = enable_aec
         self.aec = AdaptiveEchoCanceller(
             samples_per_frame=engine.samples_per_frame,
             device=torch.device("cpu"),
         )
-        self.last_speaker_frame = torch.zeros(1, 1, engine.samples_per_frame, dtype=torch.float32)
+        self.last_speaker_pcm = torch.zeros(1, 1, engine.samples_per_frame)
 
     def step_io_frame(
         self,
-        session: SessionContext,
+        session: Any,
         raw_mic_pcm: torch.Tensor,
-        on_tool_complete: Optional[Callable[[str, Any], None]] = None,
         block_on_generation: bool = False,
-    ) -> Tuple[FrameStepResult, bool]:
+    ) -> Tuple[Any, bool]:
         if self.enable_aec:
-            clean_mic, is_double_talk = self.aec.process_frame(
-                near_end_mic_pcm=raw_mic_pcm.detach().cpu(),
-                far_end_speaker_pcm=self.last_speaker_frame,
-            )
+            clean_mic, is_dt = self.aec.process_frame(raw_mic_pcm, self.last_speaker_pcm)
         else:
-            clean_mic = raw_mic_pcm
-            is_double_talk = False
+            clean_mic, is_dt = raw_mic_pcm, False
 
-        res = self.engine.step_waveform(
+        step_res = self.engine.step_frame(
             session=session,
             user_pcm_frame=clean_mic,
-            on_tool_complete=on_tool_complete,
             block_on_generation=block_on_generation,
         )
-        self.last_speaker_frame = res.ai_pcm_frame.detach().cpu()
-        return res, is_double_talk
+        self.last_speaker_pcm = step_res.ai_pcm_frame.detach().cpu()
+        return step_res, is_dt

@@ -1,51 +1,29 @@
-from .backends import (
-    BaseLLMBackend,
+from .clause_parser import (
     ClauseStreamParser,
-    HuggingFaceLLMBackend,
     LLMStreamEvent,
-    OpenAICompatibleLLMBackend,
-    RuleBasedMockLLMBackend,
     SpeechStyleDirective,
-    build_duplex_system_prompt,
-    create_llm_backend,
+    strip_thinking_blocks,
 )
-from .kv_driver import (
-    BaseKVDriver,
-    CShimKVDriver,
-    DirectCtypesKVDriver,
-    KVModelCapabilities,
-    create_kv_driver,
-    find_c_shim_library,
-)
-from .kv_profiles import (
-    BUILTIN_PROFILES,
-    KVCalibrationConfig,
-    ModelKVProfile,
-    ThoughtStreamFilter,
-    detect_profile_name,
-    resolve_model_profile,
-)
+from .kv_driver import BaseKVDriver, KVInputMode, KVModelCapabilities, create_kv_driver
+from .kv_profiles import ModelKVProfile, ThoughtStreamFilter, resolve_model_profile
+from .streaming_kv_brain import StreamingKVBrain
+from .thought_board import BoardStateManager, SplitBrainThinker, ThoughtBoard, parse_thought_board
 
 __all__ = [
-    "BUILTIN_PROFILES",
     "BaseKVDriver",
-    "BaseLLMBackend",
-    "CShimKVDriver",
+    "BoardStateManager",
     "ClauseStreamParser",
-    "DirectCtypesKVDriver",
-    "HuggingFaceLLMBackend",
-    "KVCalibrationConfig",
+    "KVInputMode",
     "KVModelCapabilities",
     "LLMStreamEvent",
     "ModelKVProfile",
-    "OpenAICompatibleLLMBackend",
-    "RuleBasedMockLLMBackend",
     "SpeechStyleDirective",
+    "SplitBrainThinker",
+    "StreamingKVBrain",
+    "ThoughtBoard",
     "ThoughtStreamFilter",
-    "build_duplex_system_prompt",
     "create_kv_driver",
-    "create_llm_backend",
-    "detect_profile_name",
-    "find_c_shim_library",
+    "parse_thought_board",
     "resolve_model_profile",
+    "strip_thinking_blocks",
 ]

@@ -1,27 +1,21 @@
-from .streaming_ear import (
-    AlignedSegment,
+from .audio_utils import (
     AudioNormalizer,
-    EarStepEvent,
-    ParalinguisticFeatures,
-    ProsodyAnalyzer,
-    RecognizedUtterance,
-    StreamingEar,
-    WhisperTimestampExtractor,
     is_complete_utterance_text,
     is_continuation_utterance_text,
     is_hesitation_filler_text,
+    resample_24k_to_16k_antialias,
 )
+from .prosody_lite import ProsodySnapshot, StreamingProsodyTracker
+from .speech_cpp_asr import SpeechCppASR, detect_speech_cpp_asr
 
 __all__ = [
-    "AlignedSegment",
     "AudioNormalizer",
-    "EarStepEvent",
-    "ParalinguisticFeatures",
-    "ProsodyAnalyzer",
-    "RecognizedUtterance",
-    "StreamingEar",
-    "WhisperTimestampExtractor",
+    "ProsodySnapshot",
+    "SpeechCppASR",
+    "StreamingProsodyTracker",
+    "detect_speech_cpp_asr",
     "is_complete_utterance_text",
     "is_continuation_utterance_text",
     "is_hesitation_filler_text",
+    "resample_24k_to_16k_antialias",
 ]

@@ -4,8 +4,8 @@ from .zero_shot_tts import (
     ProceduralFormantTTSBackend,
     QueuedAudioFrame,
     SpeakerProfile,
+    SpeechCppZeroShotTTSBackend,
     StreamingVocalCordBuffer,
-    WSLIrodoriZeroShotTTSBackend,
     create_tts_backend,
 )
 
@@ -15,7 +15,7 @@ __all__ = [
     "ProceduralFormantTTSBackend",
     "QueuedAudioFrame",
     "SpeakerProfile",
+    "SpeechCppZeroShotTTSBackend",
     "StreamingVocalCordBuffer",
-    "WSLIrodoriZeroShotTTSBackend",
     "create_tts_backend",
 ]

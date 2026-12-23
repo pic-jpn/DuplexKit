@@ -1,142 +1,183 @@
 # DuplexKit
 
-[English](README.en.md)
+[English README](README.en.md)
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg) ![Full-Duplex](https://img.shields.io/badge/Audio-24kHz%20%2F%2080ms%20Full--Duplex-38bdf8.svg) ![Powered by duplex.cpp](https://img.shields.io/badge/Native%20Shim-duplex.cpp-orange.svg) ![TTS](https://img.shields.io/badge/TTS-speech.cpp%20(Irodori--TTS)-34d399.svg)
+**DuplexKit** は、**`duplex.cpp` のリファレンス実装・動作確認環境** として使える、シンプルな **Single-Model Multi-Seq TextKV** 全二重（Full-Duplex）音声対話アプリケーションです。
 
-**`DuplexKit`** は、ローカル GPU（VRAM 16 GB クラス）で動作する **リアルタイム・フルデュプレックス（全二重）日本語音声対話システム** です。
-
-音声対応マルチモーダル LLM（Gemma 4 E4B など）へ 240ms 間隔でマイク音声を直接 KV キャッシュ投入し、**超低遅延応答（TTFA ~300–430ms）・自然な相槌（Backchannel）・言い淀み待機・発話中の割り込み（Barge-in / HOLD / YIELD / STEER）** を実現します。
-
-ネイティブ KV 制御層は別リポジトリの **[`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)** として分離されています。
+学習済みの汎用 LLM（GGUF / `llama.cpp`）と音声サーバー（`speech.cpp`）をそのまま組み合わせ、**OpenAI Realtime API 互換サーバー (`server/`)** と **独立した Web UI (`ui/`)** に分離した構成で、低遅延なリアルタイム全二重対話の動作を手軽に検証・カスタマイズできます。
 
 ---
 
-## 主な特徴
+## リファレンス構成（3層分離）
 
-- **Streaming KV 全二重対話（Route-B）**: ASR（音声認識）を挟まず、音声フレームを直接 KV キャッシュへ逐次追記しながら 1 ステップの Logit Probe でターンテイキング判定（`WAIT` / `BACKCHANNEL` / `SPEAK` / `INTERRUPT`）を実行します。
-- **2 トラック全二重スタジオ Web UI**:
-  - **1. セットアップ画面**: 話者・参照音声 WAV・ペルソナ・AEC・音量を事前設定＆ローカル保存
-  - **2. 全幅デモ画面**: 上段（ユーザー入力波形）と下段（AI 出力波形＋リアルタイムテキスト）を 20ms 解像度で完全時間同期表示し、Double-Talk・相槌（緑波形）・Barge-in（赤マーカー）を可視化
-- **3 モード自動切替のモデル非依存構成**: [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)（Layer 1）＋ `kv_profiles.py`（Layer 2）により、起動時のケーパビリティ判定だけで以下 3 モードを透過的に切り替えます（モデル名ハードコードなし）：
-  - **`AUDIO_STREAM`**: Gemma 4 E4B のような Causal Streaming Audio Encoder（音声を直接 KV 投入）
-  - **`AUDIO_BATCH`**: Non-Causal Audio Encoder（PCM 蓄積＋再エンコード）
-  - **`TEXT_ONLY`（Streaming ASR → テキスト KV）**: `mmproj` を持たない **任意のテキスト GGUF LLM**（Gemma 4 12B / Qwen3 8B 等）を CPU `sherpa-onnx` SenseVoiceSmall INT8 + LCP 差分ロールバックでそのまま全二重対話化
-- **超低遅延ゼロショット TTS**: [`speech.cpp`](https://github.com/nyosegawa/speech.cpp)（[Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`）と連携し、TTS 初回生成 ~30–110ms で自然な日本語発話を合成します。
-- **1 モデル共有マルチエージェント対応**: `n_seq_max=4` による KV シーケンス分離で、1 つの GPU モデル上で 2 体の AI 同士がリアルタイムに全二重会話するデモ（`scripts/record_ai_to_ai_demo.py`）も動作します。
+DuplexKit は「音声 I/O（ASR/TTS）」「OpenAI 互換 API サーバー（LLM KV 管理＋全二重制御）」「画面表示（Web UI）」を明確に分離しています。
 
----
-
-## アーキテクチャ
-
-```mermaid
-flowchart TB
-    subgraph UI["Web UI (web/index.html + AudioWorklet)"]
-        U1["上段: マイク 24kHz/80ms 入力 & リアルタイム波形"]
-        U2["下段: AI 24kHz/80ms 出力波形 & ストリーミングテキスト"]
-    end
-
-    subgraph Runtime["DuplexKit (Python Runtime)"]
-        R1["web_server.py (WebSocket / 80ms Full-Duplex Loop)"]
-        R2["StreamingKVDuplexEngine (VAD / ターン制御 / 相槌 / 割り込み / 先読み)"]
-        R3["kv_profiles.py (モデル自動判定・キャリブレーション)"]
-    end
-
-    subgraph Native["Native Backends"]
-        N1["duplex.cpp (duplex.dll / libduplex.so) + llama.cpp + mtmd"]
-        N2["speech.cpp (Irodori-TTS v5 / Vulkan)"]
-    end
-
-    U1 & U2 <-->|"WebSocket (PCM float32 + JSON)"| R1
-    R1 <--> R2
-    R2 <--> R3
-    R2 <-->|"streaming_kv_server (:8080) or In-Process"| N1
-    R2 <-->|"HTTP /v1/audio/speech (:7860)"| N2
+```text
+[Browser / OpenAI Realtime Client]   (ui/ :3000 — ビルド不要の静的クライアント)
+        │  WebSocket /v1/realtime (24kHz PCM16 双方向 + duplex.* 可視化イベント)
+        │  REST /v1/models, /v1/chat/completions, /v1/duplex/config, /v1/duplex/voices
+        ▼
+[DuplexKit API Server]               (server/ :8000 — 単一プロセス)
+  ├── StreamingKVDuplexEngine        80ms (24kHz / 1,920 samples) 全二重制御ループ
+  └── StreamingKVBrain (in-process)  duplex.cpp / llama.cpp による1モデル・マルチKV共有
+        ├── seq_id=0 : 前景リアルタイム対話 (TextKV 増分プリフィル)
+        ├── seq_id=1 : AI発話中の割り込み・掛け合い監視 (C / H / Y / T)
+        └── seq_id=2 : 裏思考ボード更新器 (Thinker / Thought Board)
+        │  OpenAI 互換 /v1/audio/transcriptions & /v1/audio/speech
+        ▼
+[speech.cpp Server]                  (:7860 — 外部音声バックエンド)
+  ├── ASR : nemotron-3.5-asr-streaming-0.6b-ja-dialogue
+  └── TTS : irodori-tts-v5-pdd2 (+ w384-48k ゼロショット音声クローン)
 ```
 
-より詳細な設計背景については [Architecture.md](Architecture.md) を参照してください。
+- **標準 API 互換**: `/v1/realtime` は OpenAI Realtime API のイベント形式（24kHz PCM16）に準拠しており、汎用クライアントからも接続できます。相槌・裏思考ボード・レイテンシ等の可視化情報は `duplex.*` 拡張イベントとして送信します。
+- **設定の外部化とライブ編集**: すべてのパス・ポート・チューニング値は [config.example.toml](config.example.toml)（ローカル用 `config.toml`）と `prompts/` に分離されており、主要パラメータは Web UI から説明付きで即時変更・保存できます。
 
 ---
 
-## セットアップ手順
+## 全二重“らしい”会話を実現する DuplexKit の制御
 
-### 1. 前提コンポーネントの準備
+専用の音声対話ファインチューニングを行わず、既存の汎用 LLM と TTS の組み合わせで自然な掛け合いを実現するため、DuplexKit 側では以下の制御を行っています。
 
-1. **`duplex.cpp` のビルド**
-   - [pic-jpn/duplex.cpp](https://github.com/pic-jpn/duplex.cpp) を本リポジトリの兄弟フォルダ（`../duplex.cpp`）に配置してビルドすると、`DuplexKit` が `../duplex.cpp/build/duplex.dll`（または `libduplex.so` / `libduplex.dylib`）を自動検出します。
-   - 別の場所に置く場合は環境変数 `DUPLEX_KV_SHIM_PATH` または `--shim-path` で指定してください。
+1. **1モデル・マルチシーケンス KV 共有（`seq_id=0 / 1 / 2`）**
+   - ロードした単一モデル（例：Gemma 4 12B Q4_K_M）の重みを共有したまま、KV キャッシュを 3 つのシーケンスに分離します。
+   - 前景の `seq_id=0` はストリーミング ASR の差分テキストを LCP（最長共通接頭辞）で増分プリフィルし、裏側の `seq_id=2`（Thinker）は `_PriorityRLock` の `background()` で 1 トークン刻みにプリエンプティブ実行するため、前景の応答レイテンシを邪魔しません（[duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)）。
 
-2. **GGUF モデル・`llama.cpp`・`speech.cpp` の配置（Windows 既定パス）**
-   既定では `%LOCALAPPDATA%\DuplexKit\` 配下を参照します（環境変数 `DUPLEX_LLAMA_DIR` / `DUPLEX_MODEL_4B` / `DUPLEX_MMPROJ_4B` 等で上書き可能）：
-   - `%LOCALAPPDATA%\DuplexKit\llama-rocm\` — `llama.cpp` 実行バイナリ・DLL 群（`llama.dll`, `mtmd.dll`, `ggml-*.dll`）
-   - `%LOCALAPPDATA%\DuplexKit\models\` — 推奨モデル：
-     - `gemma-4-E4B-it-Q8_0.gguf`（約 7.7 GB、16 GB VRAM 推奨）
-     - `mmproj-gemma-4-E4B-it-BF16.gguf`（約 946 MB）
-   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) の `speech.exe`（[`irodori-tts-v5-pdd2`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) + `w384-48k`）
+   ```python
+   # duplex_kit/llm/streaming_kv_brain.py
+   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
+   with self._lock.background():
+       if _is_aborted():
+           break
+       self.pos2 = self.driver.decode_tokens(
+           [tid], self.pos2, seq_id=self._seq_think, need_last_logit=True
+       )
+   ```
 
-3. **参照音声 WAV の用意（重要）**
-   - **音声の権利関係への配慮から、本リポジトリには参照音声ファイルを含めていません。**
-   - 任意のクリーンな日本語音声（3〜10 秒程度、モノラル WAV）をご自身で用意・録音または生成し、`voice/sample_voice.wav` に配置するか、Web UI のセットアップ画面からアップロードしてください。
-   - 参照音声を設定しない場合は、プリセットの `voice_caption` によるゼロショット合成にフォールバックします（声質を文節間で完全に固定したい場合は参照音声 WAV の設定を推奨します）。
+2. **無音タイマーに頼らない Logit 駆動ターンテイキング（`[W] / [B] / [S] / [I]`）**
+   - 固定の無音時間（例：800ms 待ち）で発話終了を待つ代わりに、約 240ms ごとに先頭 1 トークンの制御タグ確率 **`[W]`（待機）/ `[B]`（相槌）/ `[S]`（応答開始）/ `[I]`（無視）** をプローブし、直後に `seq_rm` でプローブ末尾だけロールバックして KV を連続状態のまま保ちます（[duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)）。
+   - 軽量な純 NumPy 韻律解析（[duplex_kit/audio/prosody_lite.py](duplex_kit/audio/prosody_lite.py)：語尾ピッチ下降・疑問の上昇調・語尾伸び・声のテンション）を一時コンテキストとして添えることで、言い淀みや継続節を待ったり、文完結と同時に約 300〜400ms の TTFA で話し始めたりできます。
 
-### 2. Web UI の起動（Windows）
+   ```python
+   # duplex_kit/llm/streaming_kv_brain.py (turn_push_probe)
+   delta_bw = raw["B"] - raw["W"]
+   delta_sw = raw["S"] - raw["W"]
 
+   # Roll back probe suffix (+ ephemeral prosody note) so KV remains contiguous
+   self.driver.seq_rm(self._seq_main, pos_before_probe, -1)
+   self.pos0 = pos_before_probe
+   ```
+
+3. **文脈に合う傾聴相槌（Backchannel）**
+   - ユーザーが話している途中で `p_b` や `delta_bw`（`lB - lW`）のスパイクと息継ぎ・節境界が重なった瞬間だけ、`[B]` から 2〜6 文字の短い相槌を生成して控えめな音量でオーバーラップ再生します（[duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)）。
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py
+   direct_pb_bc = (
+       can_bc
+       and in_breath_pause
+       and has_fresh_seg
+       and turn_age_frames >= 8
+       and st.turn_voiced_frames >= 6
+       and p_b >= 0.20
+   )
+   ```
+
+4. **AI 発話中の非破壊オーバーラップ判定＆割り込み同期（`C / H / Y / T`）**
+   - AI が話している間にユーザーが声を発すると、`seq_id=1` を開いて **`CONTINUE (C)` / `HOLD (H)` / `YIELD (Y)` / `STEER (T)`** を即座に判定します。
+   - 本気の割り込み（`YIELD`）時は 5ms コサインフェードアウトで即停止し、**「実際に声に出し終えた文字位置 (`spoken_text`)」** だけを `seq_id=0` の KV 履歴へ同期して未発話部分を破棄します（[duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)）。
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py (_sync_yield)
+   self.kv_client.overlap_end()
+   self.kv_client.turn_sync_interrupt(action="YIELD", spoken_text=spoken_txt)
+   ```
+
+5. **文節ストリーミング TTS とゼロショット声質の安定化**
+   - 第 1 文節は最速で合成・再生して初動（TTFA）を短縮しつつ、長い文は助詞・句読点境界で一定文字数（既定 `tts_max_clause_chars = 28`）以内に自動分割して合成することで、長文応答でもゼロショット参照音声の声質が崩れにくくしています（[duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)）。
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py (_launch_kv_speak_stream)
+   sub_clauses = self._split_long_clause_for_tts(clause_text, max_chars=self.tts_max_clause_chars)
+   for sub_idx, sub_text in enumerate(sub_clauses):
+       wav = self.tts_backend.synthesize_clause(sub_text, session.speaker_profile, style=style)
+       session.vocal_buffer.enqueue_clause_waveform(
+           wav, text=sub_text, pause_after_sec=style.pause_after_sec if sub_idx == len(sub_clauses) - 1 else 0.14
+       )
+   ```
+
+---
+
+## ディレクトリ構成
+
+- `config.example.toml` — 設定テンプレート（`config.toml` にコピーして使用）
+- `prompts/` — 前景システムプロンプト (`foreground_system.txt`)・裏思考プロンプト (`thinker_system.txt`)
+- `duplex_kit/` — コアライブラリ（TOML 設定、TextKV Brain、Thought Board、全二重ランタイム、speech.cpp ASR/TTS、軽量韻律解析）
+- `server/` — OpenAI 互換 API サーバー（`python -m server`）
+- `ui/` — 独立 Web UI クライアント（`python -m ui`）
+- `scripts/` — Windows (`start.ps1`) / Linux (`start.sh`) 一括起動ランチャー
+
+---
+
+## クイックスタート
+
+### 1. 設定ファイルの準備
+```bash
+cp config.example.toml config.toml
+# config.toml の [llm] model_path / llama_dir 等を環境に合わせて編集
+```
+
+### 2. モックモードで動作確認（GPU・モデル不要）
+
+**Windows (PowerShell):**
 ```powershell
-# 1. 音声ネイティブ Streaming KV（Gemma 4 E4B + mmproj）で起動
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV
-
-# 2. 任意のテキスト専用 GGUF モデル（TEXT_ONLY + CPU SenseVoice ASR）で起動
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -Model "$env:LOCALAPPDATA\DuplexKit\models\Qwen3-8B-Q4_K_M.gguf"
-
-# 3. Gemma 4 12B（音声非対応モデル）を TEXT_ONLY + ASR で起動
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -TextOnly -ModelSize 12B
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mock
 ```
 
-起動後、ブラウザで `http://127.0.0.1:8765` を開きます。
-1. **セットアップ画面** で話者・参照 WAV・ペルソナを設定して保存
-2. **「設定を保存してデモ画面へ進む →」** から **「通話開始 (マイク接続)」** をクリック
+**Linux:**
+```bash
+./scripts/start.sh --mock
+```
 
-軽量モックモード（GPU・モデル不要で UI だけ確認）：
+起動完了メッセージが表示されたら、ブラウザで `http://127.0.0.1:3000` を開きます。
+
+### 3. フル構成で起動（Single-Model Multi-Seq TextKV + speech.cpp）
+
+**Windows (PowerShell):**
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -Mock
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+**Linux:**
+```bash
+./scripts/start.sh
+```
+
+### 4. API サーバーと Web UI を個別に起動する
+```bash
+# API サーバー (:8000)
+python -m server --config config.toml
+
+# 独立 Web UI (:3000)
+python -m ui --config config.toml
 ```
 
 ---
 
-## テスト・評価スクリプト
+## 主なエンドポイント (`server/`)
 
-- **KV アダプタ単体・結合テスト（モデル不要・高速）**:
-  ```powershell
-  python scripts/test_kv_adapter.py
-  ```
-- **6 シナリオ自動音声評価（通常発話・言い淀み・長話相槌・オーバーラップ 3 種）**:
-  ```powershell
-  python scripts/eval_streaming_kv_full.py
-  ```
-- **モデル別キャリブレーション補助**:
-  ```powershell
-  python scripts/calibrate_kv_profile.py --help
-  ```
-- **AI × AI 全二重自律対話デモ（1 モデル共有 / `n_seq_max=4`）**:
-  ```powershell
-  python scripts/record_ai_to_ai_demo.py
-  ```
+| エンドポイント | プロトコル | 説明 |
+|---|---|---|
+| `/v1/realtime` | WebSocket | OpenAI Realtime API 互換（24kHz PCM16 双方向 ＋ `duplex.*` 拡張イベント） |
+| `/v1/models` | GET | ロード中モデル一覧（OpenAI 互換） |
+| `/v1/chat/completions` | POST | OpenAI 互換 Chat Completions（SSE ストリーミング対応、`seq_id=2` 実行） |
+| `/v1/duplex/info` | GET | UI セットアップ用メタデータ・話者プリセット一覧 |
+| `/v1/duplex/config` | GET / POST | ランタイム設定の取得（説明付き）・即時反映・`config.toml` 保存 |
+| `/v1/duplex/voices` | POST | ゼロショット音声クローン用 参照 WAV アップロード |
+| `/health` | GET | ヘルスチェック |
 
 ---
 
-## 使用上の注意点
+## ライセンス
 
-- **推奨 VRAM**: `Gemma 4 E4B Q8_0 + BF16 mmproj` ＋ `speech.cpp` で合計 **約 12.5〜13.5 GB**（VRAM 16 GB GPU で快適に動作）。VRAM 8〜12 GB の環境では `Q4_K_M` を使用してください。
-- **エコー対策**: スピーカー出力で使う場合はブラウザ側 AEC（既定 ON）を有効にするか、ヘッドセット／イヤホンの使用を推奨します。
-- **Windows OpenMP 競合**: `streaming_kv_server.py` を別プロセスとして起動する構成（既定）では発生しませんが、`numpy` / `PyTorch` と `duplex.dll` を同一プロセス内で動かすスクリプトでは環境変数 `KMP_DUPLICATE_LIB_OK=TRUE` が必要になる場合があります。
-
----
-
-## 関連・参考プロジェクト
-
-- **[duplex.cpp](https://github.com/pic-jpn/duplex.cpp)** — 本プロジェクトのネイティブ C/C++ Streaming KV シム
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — GGUF 推論エンジン & `mtmd` マルチモーダル音声エンコーダ
-- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — 高速ネイティブ TTS サーバー（Irodori-TTS v5 実行基盤）
-- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)** — 日本語ゼロショット TTS モデル（[`dena-ai/Irodori-TTS-v5-Small-PDD-2step`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) を含む）
-- **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — フルデュプレックス音声対話の先駆的モデル
-- **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — ターンテイキング予測研究
+`duplex.cpp` と同じく [MIT License](LICENSE) のもとで公開されています。

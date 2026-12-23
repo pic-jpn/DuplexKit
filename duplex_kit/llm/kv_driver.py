@@ -20,6 +20,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import ctypes
+import math
 import os
 from pathlib import Path
 import random
@@ -59,6 +60,9 @@ class KVModelCapabilities:
     default_media_marker: str
     driver_name: str
     input_mode: str = ""
+    supports_vision: bool = False
+    n_ctx: int = 0
+    n_ctx_seq: int = 0
 
     def __post_init__(self) -> None:
         if not self.input_mode:
@@ -80,6 +84,9 @@ class BaseKVDriver(ABC):
     @abstractmethod
     def token_to_piece(self, token_id: int) -> str:
         raise NotImplementedError
+
+    def token_to_bytes(self, token_id: int) -> bytes:
+        return self.token_to_piece(token_id).encode("utf-8", "replace")
 
     @abstractmethod
     def is_eog(self, token_id: int) -> bool:
@@ -118,6 +125,14 @@ class BaseKVDriver(ABC):
     @abstractmethod
     def sample_next(self, temperature: float = 0.35, top_k: int = 24) -> int:
         raise NotImplementedError
+
+    def sample_next_penalized(
+        self,
+        temperature: float = 0.35,
+        top_k: int = 24,
+        penalize_tokens: Optional[Dict[int, float]] = None,
+    ) -> int:
+        return self.sample_next(temperature=temperature, top_k=top_k)
 
     @abstractmethod
     def audio_begin(
@@ -215,6 +230,17 @@ class BaseKVDriver(ABC):
         if st:
             st["active"] = False
             st["tokens"] = []
+
+    def image_rgb(
+        self,
+        seq_id: int,
+        current_pos: int,
+        rgb_bytes: bytes,
+        width: int,
+        height: int,
+    ) -> int:
+        """Append one packed RGB24 image outside an active audio/text turn; returns next KV pos."""
+        raise NotImplementedError("image_rgb is not supported by this driver")
 
     def warmup_audio(self, step_ms: int = 400) -> None:
         return
@@ -321,12 +347,24 @@ class CShimKVDriver(BaseKVDriver):
             )
 
         supports_stream = bool(self._lib.duplex_kv_supports_audio_stream(self._h))
+        supports_vision = (
+            bool(self._lib.duplex_kv_supports_vision(self._h))
+            if self._has_vision_api
+            else False
+        )
         if self._has_input_mode_api:
             input_mode = KVInputMode.from_c_enum(int(self._lib.duplex_kv_get_input_mode(self._h)))
         else:
             input_mode = KVInputMode.AUDIO_STREAM if supports_stream else (
                 KVInputMode.AUDIO_BATCH if mmproj_path else KVInputMode.TEXT_ONLY
             )
+
+        n_ctx_actual = int(self._lib.duplex_kv_get_n_ctx(self._h)) if self._has_n_ctx_api else int(n_ctx)
+        n_ctx_seq_actual = (
+            int(self._lib.duplex_kv_get_n_ctx_seq(self._h))
+            if self._has_n_ctx_seq_api
+            else max(512, int(n_ctx) // max(1, int(n_seq_max)))
+        )
 
         self._caps = KVModelCapabilities(
             sample_rate=int(self._lib.duplex_kv_get_sample_rate(self._h)),
@@ -340,6 +378,9 @@ class CShimKVDriver(BaseKVDriver):
             default_media_marker=self._get_default_media_marker(),
             driver_name="c_shim",
             input_mode=input_mode,
+            supports_vision=supports_vision,
+            n_ctx=n_ctx_actual,
+            n_ctx_seq=n_ctx_seq_actual,
         )
 
     def _bind(self) -> None:
@@ -438,6 +479,29 @@ class CShimKVDriver(BaseKVDriver):
             S.duplex_kv_text_end.argtypes = [ctypes.c_void_p, ctypes.c_int32]
             S.duplex_kv_text_end.restype = None
 
+        self._has_n_ctx_api = hasattr(S, "duplex_kv_get_n_ctx")
+        if self._has_n_ctx_api:
+            S.duplex_kv_get_n_ctx.argtypes = [ctypes.c_void_p]
+            S.duplex_kv_get_n_ctx.restype = ctypes.c_int32
+        self._has_n_ctx_seq_api = hasattr(S, "duplex_kv_get_n_ctx_seq")
+        if self._has_n_ctx_seq_api:
+            S.duplex_kv_get_n_ctx_seq.argtypes = [ctypes.c_void_p]
+            S.duplex_kv_get_n_ctx_seq.restype = ctypes.c_int32
+
+        self._has_vision_api = hasattr(S, "duplex_kv_supports_vision") and hasattr(S, "duplex_kv_image_rgb")
+        if self._has_vision_api:
+            S.duplex_kv_supports_vision.argtypes = [ctypes.c_void_p]
+            S.duplex_kv_supports_vision.restype = ctypes.c_int32
+            S.duplex_kv_image_rgb.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            S.duplex_kv_image_rgb.restype = ctypes.c_int32
+
     def _get_meta_str(self, key: str, buf_size: int = 512) -> str:
         buf = ctypes.create_string_buffer(buf_size)
         n = int(self._lib.duplex_kv_get_meta_str(self._h, key.encode("utf-8"), buf, buf_size))
@@ -466,12 +530,15 @@ class CShimKVDriver(BaseKVDriver):
             n = int(self._lib.duplex_kv_tokenize(self._h, b, len(b), buf, cap, int(add_special), int(parse_special)))
         return [buf[i] for i in range(max(0, n))]
 
-    def token_to_piece(self, token_id: int) -> str:
+    def token_to_bytes(self, token_id: int) -> bytes:
         buf = ctypes.create_string_buffer(128)
         n = int(self._lib.duplex_kv_token_to_piece(self._h, int(token_id), buf, 128))
-        if n < 0:
-            return ""
-        return buf.raw[:n].decode("utf-8", "replace")
+        if n <= 0:
+            return b""
+        return bytes(buf.raw[:n])
+
+    def token_to_piece(self, token_id: int) -> str:
+        return self.token_to_bytes(token_id).decode("utf-8", "replace")
 
     def is_eog(self, token_id: int) -> bool:
         return bool(self._lib.duplex_kv_is_eog(self._h, int(token_id)))
@@ -528,6 +595,59 @@ class CShimKVDriver(BaseKVDriver):
 
     def sample_next(self, temperature: float = 0.35, top_k: int = 24, seed: int = 0) -> int:
         return int(self._lib.duplex_kv_sample_next(self._h, ctypes.c_float(temperature), int(top_k), int(seed)))
+
+    def sample_next_penalized(
+        self,
+        temperature: float = 0.35,
+        top_k: int = 24,
+        penalize_tokens: Optional[Dict[int, float]] = None,
+    ) -> int:
+        """
+        Exact penalized softmax sampling over `duplex_kv_sample_next` + `duplex_kv_get_logits_subset`
+        without modifying `duplex.cpp`:
+          - Common path (first draw not in penalize_tokens): 0 extra C calls.
+          - Penalized hit: accepts with probability exp(-penalty / T) (exact penalized distribution),
+            redrawing with fresh seeds and widened top_k up to 10 tries, then falling back to
+            max(logit - penalty) across observed candidates.
+        """
+        if not penalize_tokens:
+            return self.sample_next(temperature=temperature, top_k=top_k)
+
+        eff_temp = max(0.18, float(temperature))
+        eff_k = max(int(top_k), min(64, int(top_k) + len(penalize_tokens) + 8))
+        seen: List[int] = []
+
+        # 1st draw uses requested temperature & top_k when temperature > 0.05
+        first_tid = self.sample_next(
+            temperature=temperature if temperature > 0.05 else eff_temp,
+            top_k=max(1, int(top_k)) if temperature > 0.05 else eff_k,
+            seed=random.randint(1, 0x7FFFFFFF),
+        )
+        pen0 = float(penalize_tokens.get(first_tid, 0.0))
+        if pen0 <= 0.0:
+            return first_tid
+        if temperature > 0.05 and random.random() < math.exp(-pen0 / eff_temp):
+            return first_tid
+        seen.append(first_tid)
+
+        for _ in range(9):
+            cand = self.sample_next(
+                temperature=eff_temp,
+                top_k=eff_k,
+                seed=random.randint(1, 0x7FFFFFFF),
+            )
+            pen = float(penalize_tokens.get(cand, 0.0))
+            if pen <= 0.0:
+                return cand
+            if random.random() < math.exp(-pen / eff_temp):
+                return cand
+            if cand not in seen:
+                seen.append(cand)
+
+        if len(seen) == 1:
+            return seen[0]
+        logits = self.get_logits_subset(seen)
+        return max(seen, key=lambda t: logits.get(t, -1e9) - float(penalize_tokens.get(t, 0.0)))
 
     def audio_begin(
         self,
@@ -614,6 +734,38 @@ class CShimKVDriver(BaseKVDriver):
             super().text_end(seq_id)
             return
         self._lib.duplex_kv_text_end(self._h, int(seq_id))
+
+    def image_rgb(
+        self,
+        seq_id: int,
+        current_pos: int,
+        rgb_bytes: bytes,
+        width: int,
+        height: int,
+    ) -> int:
+        if not self._has_vision_api:
+            raise RuntimeError("Loaded duplex shim does not expose duplex_kv_image_rgb")
+        w = int(width)
+        h = int(height)
+        expected = w * h * 3
+        if w <= 0 or h <= 0 or len(rgb_bytes) != expected:
+            raise ValueError(
+                f"image_rgb expected {expected} RGB24 bytes for {w}x{h}, got {len(rgb_bytes)}"
+            )
+        buf = (ctypes.c_uint8 * expected).from_buffer_copy(rgb_bytes)
+        new_pos = int(
+            self._lib.duplex_kv_image_rgb(
+                self._h,
+                int(seq_id),
+                int(current_pos),
+                buf,
+                w,
+                h,
+            )
+        )
+        if new_pos < 0:
+            raise RuntimeError(f"duplex_kv_image_rgb failed (seq={seq_id}, rc={new_pos})")
+        return new_pos
 
     def close(self) -> None:
         if getattr(self, "_h", None):
@@ -854,6 +1006,13 @@ class DirectCtypesKVDriver(BaseKVDriver):
         self._sampler_key: Optional[Tuple[float, int]] = None
         self._audio_states: Dict[int, _DirectAudioSeqState] = {}
 
+        n_ctx_actual = int(self.llama.llama_n_ctx(self.ctx)) if hasattr(self.llama, "llama_n_ctx") else int(n_ctx)
+        n_ctx_seq_actual = (
+            int(self.llama.llama_n_ctx_seq(self.ctx))
+            if hasattr(self.llama, "llama_n_ctx_seq")
+            else max(512, int(n_ctx) // max(1, int(n_seq_max)))
+        )
+
         self._caps = KVModelCapabilities(
             sample_rate=self.sample_rate,
             supports_audio_stream=self.support_stream,
@@ -866,6 +1025,8 @@ class DirectCtypesKVDriver(BaseKVDriver):
             default_media_marker=self._get_default_media_marker(),
             driver_name="direct_ctypes",
             input_mode=input_mode,
+            n_ctx=n_ctx_actual,
+            n_ctx_seq=n_ctx_seq_actual,
         )
 
     def _bind(self) -> None:
@@ -894,6 +1055,12 @@ class DirectCtypesKVDriver(BaseKVDriver):
         L.llama_init_from_model.argtypes = [ctypes.c_void_p, _LlamaContextParams]
         L.llama_init_from_model.restype = ctypes.c_void_p
         L.llama_free.argtypes = [ctypes.c_void_p]
+        if hasattr(L, "llama_n_ctx"):
+            L.llama_n_ctx.argtypes = [ctypes.c_void_p]
+            L.llama_n_ctx.restype = ctypes.c_uint32
+        if hasattr(L, "llama_n_ctx_seq"):
+            L.llama_n_ctx_seq.argtypes = [ctypes.c_void_p]
+            L.llama_n_ctx_seq.restype = ctypes.c_uint32
         L.llama_get_memory.argtypes = [ctypes.c_void_p]
         L.llama_get_memory.restype = ctypes.c_void_p
         L.llama_memory_clear.argtypes = [ctypes.c_void_p, ctypes.c_bool]
@@ -1024,12 +1191,15 @@ class DirectCtypesKVDriver(BaseKVDriver):
             n = int(self.llama.llama_tokenize(self.vocab, b, len(b), buf, cap, add_special, parse_special))
         return [buf[i] for i in range(max(0, n))]
 
-    def token_to_piece(self, token_id: int) -> str:
+    def token_to_bytes(self, token_id: int) -> bytes:
         buf = ctypes.create_string_buffer(128)
         n = int(self.llama.llama_token_to_piece(self.vocab, int(token_id), buf, 128, 0, True))
-        if n < 0:
-            return ""
-        return buf.raw[:n].decode("utf-8", "replace")
+        if n <= 0:
+            return b""
+        return bytes(buf.raw[:n])
+
+    def token_to_piece(self, token_id: int) -> str:
+        return self.token_to_bytes(token_id).decode("utf-8", "replace")
 
     def is_eog(self, token_id: int) -> bool:
         return bool(self.llama.llama_vocab_is_eog(self.vocab, int(token_id)))
@@ -1140,6 +1310,28 @@ class DirectCtypesKVDriver(BaseKVDriver):
     def sample_next(self, temperature: float = 0.35, top_k: int = 24) -> int:
         sampler = self._get_sampler(temperature=temperature, top_k=top_k)
         return int(self.llama.llama_sampler_sample(sampler, self.ctx, -1))
+
+    def sample_next_penalized(
+        self,
+        temperature: float = 0.35,
+        top_k: int = 24,
+        penalize_tokens: Optional[Dict[int, float]] = None,
+    ) -> int:
+        if not penalize_tokens:
+            return self.sample_next(temperature=temperature, top_k=top_k)
+        logits = self.llama.llama_get_logits_ith(self.ctx, -1)
+        n_vocab = int(self._caps.n_vocab)
+        saved: List[Tuple[int, float]] = []
+        try:
+            for tid, pen in penalize_tokens.items():
+                if 0 <= tid < n_vocab and pen:
+                    orig = float(logits[tid])
+                    saved.append((tid, orig))
+                    logits[tid] = orig - float(pen)
+            return self.sample_next(temperature=temperature, top_k=top_k)
+        finally:
+            for tid, orig in saved:
+                logits[tid] = orig
 
     def audio_begin(
         self,
