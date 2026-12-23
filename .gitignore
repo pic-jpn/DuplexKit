@@ -37,6 +37,10 @@ eval_outputs/
 .cache/
 .pytest_cache/
 
+# Local config & vendored third-party scratch
+config.toml
+third_party/
+
 # IDE / OS
 .vscode/
 .vs/

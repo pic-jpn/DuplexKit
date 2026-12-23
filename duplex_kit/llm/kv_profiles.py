@@ -252,11 +252,11 @@ def _make_qwen_omni_profile() -> ModelKVProfile:
         thought_close_markers=("</think>",),
         add_bos_on_system=False,
         calibration=KVCalibrationConfig(
-            speak_prob_threshold=0.70,
-            speak_prob_paused_threshold=0.50,
-            bc_delta_abs_min=-3.5,
-            bc_delta_spike_min=1.5,
-            overlap_int_threshold=0.22,
+            speak_prob_threshold=0.58,
+            speak_prob_paused_threshold=0.38,
+            bc_delta_abs_min=5.8,
+            bc_delta_spike_min=3.2,
+            overlap_int_threshold=0.65,
             mic_target_rms=0.08,
             mic_max_gain=5.0,
             recommended_step_ms=320,
@@ -283,11 +283,11 @@ def _make_ultravox_profile() -> ModelKVProfile:
         thought_close_markers=("</think>",),
         add_bos_on_system=True,
         calibration=KVCalibrationConfig(
-            speak_prob_threshold=0.70,
-            speak_prob_paused_threshold=0.50,
-            bc_delta_abs_min=-3.5,
-            bc_delta_spike_min=1.5,
-            overlap_int_threshold=0.22,
+            speak_prob_threshold=0.58,
+            speak_prob_paused_threshold=0.38,
+            bc_delta_abs_min=5.8,
+            bc_delta_spike_min=3.2,
+            overlap_int_threshold=0.65,
             mic_target_rms=0.08,
             mic_max_gain=5.0,
             recommended_step_ms=320,
@@ -405,6 +405,7 @@ class ThoughtStreamFilter:
         self.expected_tag = expected_tag
         self.in_thought = False
         self.emitted_any = False
+        self._quote_depth = 0
         self.buf = ""
         self._tag_echo = f"{profile.probe_open_bracket}{expected_tag}{profile.probe_close_bracket}"
         self._hold_prefixes = tuple(
@@ -413,14 +414,27 @@ class ThoughtStreamFilter:
 
     def feed(self, piece: str) -> Tuple[str, bool]:
         """Returns (text_to_emit, should_stop)."""
+        q_open = self.profile.quote_open
         q_close = self.profile.quote_close
-        if q_close and q_close in piece:
-            before_q = piece.split(q_close, 1)[0]
-            if before_q and not self.in_thought:
-                self.buf += before_q
-                out = self._flush_buf(final=True)
-                return out, True
-            return "", True
+        if not self.in_thought and q_close and ((q_open and q_open in piece) or q_close in piece):
+            kept: List[str] = []
+            for ch in piece:
+                if q_open and ch == q_open:
+                    if self.emitted_any or bool(self.buf.strip()) or any(c.strip() for c in kept):
+                        self._quote_depth += 1
+                    kept.append(ch)
+                elif ch == q_close:
+                    if self._quote_depth > 0:
+                        self._quote_depth -= 1
+                        kept.append(ch)
+                    else:
+                        if kept:
+                            self.buf += "".join(kept)
+                        out = self._flush_buf(final=True) if self.buf else ""
+                        return out, True
+                else:
+                    kept.append(ch)
+            piece = "".join(kept)
 
         self.buf += piece
 

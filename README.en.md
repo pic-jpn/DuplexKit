@@ -1,140 +1,177 @@
 # DuplexKit
 
-[日本語](README.md)
+[日本語 README](README.md)
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg) ![Full-Duplex](https://img.shields.io/badge/Audio-24kHz%20%2F%2080ms%20Full--Duplex-38bdf8.svg) ![Powered by duplex.cpp](https://img.shields.io/badge/Native%20Shim-duplex.cpp-orange.svg) ![TTS](https://img.shields.io/badge/TTS-speech.cpp%20(Irodori--TTS)-34d399.svg)
+**DuplexKit** is a clean, minimal **Single-Model Multi-Seq TextKV** full-duplex voice dialogue application designed as the **reference implementation and verification harness for `duplex.cpp`**.
 
-**`DuplexKit`** is a local, real-time **full-duplex spoken dialogue system** designed to run on consumer 16 GB VRAM GPUs.
-
-It streams 240ms microphone audio chunks directly into a multimodal LLM's KV cache (such as Gemma 4 E4B) without waiting for ASR, enabling **ultra-low-latency replies (~300–430ms TTFA), natural backchannels, hesitation waiting, and mid-speech barge-in / steering (HOLD / YIELD / STEER)**.
-
-The native C/C++ KV control layer is maintained in a separate repository: **[`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp)**.
+It combines an off-the-shelf GGUF LLM (`llama.cpp` / `duplex.cpp`) with an OpenAI-compatible speech server (`speech.cpp`), separated cleanly into an **OpenAI Realtime API compatible server (`server/`)** and a zero-build **standalone Web UI (`ui/`)**.
 
 ---
 
-## Key Features
+## Reference Architecture (3-Layer Separation)
 
-- **Direct Streaming KV Full-Duplex (Route-B)**: Appends audio chunks incrementally into the KV cache and runs 1-step logit probes (`WAIT` / `BACKCHANNEL` / `SPEAK` / `INTERRUPT`) every chunk (~50–65ms/step).
-- **2-Track Full-Duplex Studio Web UI**:
-  - **Step 1 — Setup Screen**: Configure speaker, reference voice WAV, persona prompt, AEC, and volume (persisted in `localStorage`).
-  - **Step 2 — Full-Width Demo Studio**: Synchronized 20ms-resolution scrolling waveforms for User (top, cyan) and AI (bottom, indigo / emerald for backchannels) with live Double-Talk bands, Barge-in markers, and real-time streaming text.
-- **Capability-Driven 3-Mode Model-Agnostic Architecture**: Powered by [`duplex.cpp`](https://github.com/pic-jpn/duplex.cpp) (Layer 1) + `kv_profiles.py` (Layer 2), automatically switching modes at runtime with zero model-name hardcoding:
-  - **`AUDIO_STREAM`**: Causal streaming audio encoders (e.g., Gemma 4 E4B) feeding audio embeddings directly into KV.
-  - **`AUDIO_BATCH`**: Non-causal audio encoders via PCM accumulation + KV rollback re-encoding.
-  - **`TEXT_ONLY` (Streaming ASR -> Incremental Text KV)**: Turns **any text-only GGUF LLM** (e.g., Gemma 4 12B, Qwen3 8B) into a full-duplex voice agent using CPU `sherpa-onnx` SenseVoiceSmall INT8 + Longest Common Prefix (LCP) diff rollback.
-- **Low-Latency Zero-Shot TTS**: Integrates with [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) ([Irodori-TTS](https://github.com/Aratako/Irodori-TTS) v5 + `w384-48k`) for ~30–110ms first-clause audio synthesis.
-- **Shared-Model Multi-Agent Mode**: Supports running two autonomous full-duplex AI agents on a **single** loaded GPU model via `n_seq_max=4` (`scripts/record_ai_to_ai_demo.py`).
+DuplexKit separates Speech I/O (`speech.cpp`), the OpenAI-compatible API Server (in-process KV Brain + full-duplex runtime), and the browser UI into independent layers:
 
----
-
-## Architecture
-
-```mermaid
-flowchart TB
-    subgraph UI["Web UI (web/index.html + AudioWorklet)"]
-        U1["Top Track: Mic 24kHz/80ms Input & Live Waveform"]
-        U2["Bottom Track: AI 24kHz/80ms Output Waveform & Streaming Text"]
-    end
-
-    subgraph Runtime["DuplexKit (Python Runtime)"]
-        R1["web_server.py (WebSocket / 80ms Full-Duplex Loop)"]
-        R2["StreamingKVDuplexEngine (VAD / Turn-Taking / Backchannel / Barge-in / Prefetch)"]
-        R3["kv_profiles.py (Model Auto-Detection & Calibration)"]
-    end
-
-    subgraph Native["Native Backends"]
-        N1["duplex.cpp (duplex.dll / libduplex.so) + llama.cpp + mtmd"]
-        N2["speech.cpp (Irodori-TTS v5 / Vulkan)"]
-    end
-
-    U1 & U2 <-->|"WebSocket (PCM float32 + JSON)"| R1
-    R1 <--> R2
-    R2 <--> R3
-    R2 <-->|"streaming_kv_server (:8080) or In-Process"| N1
-    R2 <-->|"HTTP /v1/audio/speech (:7860)"| N2
+```text
+[Browser / OpenAI Realtime Client]   (ui/ :3000 — zero-build static client)
+        │  WebSocket /v1/realtime (24kHz PCM16 duplex + duplex.* observability events)
+        │  REST /v1/models, /v1/chat/completions, /v1/duplex/config, /v1/duplex/voices
+        ▼
+[DuplexKit API Server]               (server/ :8000 — single process)
+  ├── StreamingKVDuplexEngine        80ms (24kHz / 1,920 samples) full-duplex loop
+  └── StreamingKVBrain (in-process)  Single-model multi-seq KV sharing via duplex.cpp / llama.cpp
+        ├── seq_id=0 : Foreground real-time dialogue (incremental TextKV)
+        ├── seq_id=1 : Overlap & barge-in monitor while AI is speaking (C / H / Y / T)
+        └── seq_id=2 : Background Thinker (Thought Board memory & steering)
+        │  OpenAI-compatible /v1/audio/transcriptions & /v1/audio/speech
+        ▼
+[speech.cpp Server]                  (:7860 — external speech backend)
+  ├── ASR : nemotron-3.5-asr-streaming-0.6b-ja-dialogue
+  └── TTS : irodori-tts-v5-pdd2 (+ w384-48k zero-shot voice cloning)
 ```
 
-For deeper design documentation, see [Architecture.md](Architecture.md).
+- **OpenAI API Compatibility**: `/v1/realtime` follows the OpenAI Realtime API event protocol (24kHz PCM16), allowing generic Realtime clients to connect directly. DuplexKit-specific observability (backchannels, Thought Board updates, latency telemetry) is emitted under `duplex.*` extension events.
+- **Externalized Config & Live Tuning**: Paths, ports, prompts, and duplex tuning thresholds live in [config.example.toml](config.example.toml) (`config.toml` locally) and `prompts/`. Key runtime parameters can be inspected with descriptions, applied live, and saved back to `config.toml` from the Web UI.
 
 ---
 
-## Setup
+## How DuplexKit Achieves "Full-Duplex-Like" Conversation
 
-### 1. Prerequisites
+Rather than requiring end-to-end duplex fine-tuning, DuplexKit orchestrates standard text LLMs and zero-shot TTS with five real-time control mechanisms:
 
-1. **Build `duplex.cpp`**
-   - Clone and build [pic-jpn/duplex.cpp](https://github.com/pic-jpn/duplex.cpp) as a sibling directory (`../duplex.cpp`). `DuplexKit` automatically discovers `../duplex.cpp/build/duplex.dll` (or `libduplex.so` / `libduplex.dylib`).
-   - Alternatively, set `DUPLEX_KV_SHIM_PATH` or pass `--shim-path`.
+1. **Single-Model Multi-Seq KV Sharing (`seq_id=0 / 1 / 2`)**
+   - A single loaded GGUF model (e.g. Gemma 4 12B Q4_K_M) shares its weights across three KV sequences.
+   - `seq_id=0` incrementally prefills streaming ASR transcripts via Longest Common Prefix (LCP) diffing, while `seq_id=2` (Thinker) runs in short preemptive `_PriorityRLock.background()` slices so foreground latency stays low ([duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)).
 
-2. **Place GGUF Models, `llama.cpp`, and `speech.cpp` (Windows defaults)**
-   By default, `DuplexKit` looks under `%LOCALAPPDATA%\DuplexKit\` (overridable via `DUPLEX_LLAMA_DIR`, `DUPLEX_MODEL_4B`, `DUPLEX_MMPROJ_4B`, etc.):
-   - `%LOCALAPPDATA%\DuplexKit\llama-rocm\` — `llama.cpp` shared libraries (`llama.dll`, `mtmd.dll`, `ggml-*.dll`)
-   - `%LOCALAPPDATA%\DuplexKit\models\` — Recommended weights:
-     - `gemma-4-E4B-it-Q8_0.gguf` (~7.7 GB, recommended for 16 GB VRAM)
-     - `mmproj-gemma-4-E4B-it-BF16.gguf` (~946 MB)
-   - `%LOCALAPPDATA%\DuplexKit\speech-cpp\` — [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) `speech.exe` ([`irodori-tts-v5-pdd2`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step) + `w384-48k`)
+   ```python
+   # duplex_kit/llm/streaming_kv_brain.py
+   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
+   with self._lock.background():
+       if _is_aborted():
+           break
+       self.pos2 = self.driver.decode_tokens(
+           [tid], self.pos2, seq_id=self._seq_think, need_last_logit=True
+       )
+   ```
 
-3. **Provide Your Own Reference Voice WAV (Important)**
-   - **No reference voice audio is bundled in this repository** to avoid voice rights and licensing issues.
-   - Record or generate your own clean 3–10 second mono WAV and place it at `voice/sample_voice.wav`, or upload it directly from the Web UI Setup Screen.
-   - Without a reference WAV, TTS falls back to `voice_caption` synthesis (supplying a reference WAV is recommended for consistent speaker identity across clauses).
+2. **Logit-Driven Turn-Taking (No Fixed Silence-Duration EoT Timer)**
+   - Instead of waiting for a fixed silence timeout, every ~240ms chunk probes 1-token control logits (**`[W]` Wait / `[B]` Backchannel / `[S]` Speak / `[I]` Ignore**) and immediately rolls back the probe suffix via `seq_rm` so the KV cache stays contiguous ([duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)).
+   - Lightweight pure-NumPy prosody cues ([duplex_kit/audio/prosody_lite.py](duplex_kit/audio/prosody_lite.py): pitch cadence drop, rising intonation, vowel stretch, vocal tension) are injected transiently at probe time, enabling ~300–400ms TTFA once a turn completes.
 
-### 2. Launch the Web UI (Windows)
+   ```python
+   # duplex_kit/llm/streaming_kv_brain.py (turn_push_probe)
+   delta_bw = raw["B"] - raw["W"]
+   delta_sw = raw["S"] - raw["W"]
 
+   # Roll back probe suffix (+ ephemeral prosody note) so KV remains contiguous
+   self.driver.seq_rm(self._seq_main, pos_before_probe, -1)
+   self.pos0 = pos_before_probe
+   ```
+
+3. **Context-Aware Listening Backchannels**
+   - When `p_b` or `delta_bw` (`lB - lW`) spikes at natural clause/breath boundaries while the user is still speaking, `seq_id=0` generates a brief 2–6 character backchannel (`[B]`) and mixes it at reduced gain without taking the floor ([duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)).
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py
+   direct_pb_bc = (
+       can_bc
+       and in_breath_pause
+       and has_fresh_seg
+       and turn_age_frames >= 8
+       and st.turn_voiced_frames >= 6
+       and p_b >= 0.20
+   )
+   ```
+
+4. **Non-Destructive Overlap & Barge-In Synchronization (`C / H / Y / T`)**
+   - When user speech is detected during AI playback, `seq_id=1` evaluates **`CONTINUE (C)` / `HOLD (H)` / `YIELD (Y)` / `STEER (T)`** in real time.
+   - On genuine interruption (`YIELD`), playback stops with a smooth 5ms cosine fade-out and **only the exact text already spoken aloud (`spoken_text`)** is synced back into `seq_id=0` KV history ([duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)).
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py (_sync_yield)
+   self.kv_client.overlap_end()
+   self.kv_client.turn_sync_interrupt(action="YIELD", spoken_text=spoken_txt)
+   ```
+
+5. **Clause-Level Streaming TTS with Zero-Shot Voice Stability**
+   - The first clause is synthesized immediately for low TTFA, while longer sentences are automatically split on natural phrase boundaries (`tts_max_clause_chars = 28` by default) so zero-shot reference voice timbre stays consistent even on long replies ([duplex_kit/runtime/duplex_engine.py](duplex_kit/runtime/duplex_engine.py)).
+
+   ```python
+   # duplex_kit/runtime/duplex_engine.py (_launch_kv_speak_stream)
+   sub_clauses = self._split_long_clause_for_tts(clause_text, max_chars=self.tts_max_clause_chars)
+   for sub_idx, sub_text in enumerate(sub_clauses):
+       wav = self.tts_backend.synthesize_clause(sub_text, session.speaker_profile, style=style)
+       session.vocal_buffer.enqueue_clause_waveform(
+           wav, text=sub_text, pause_after_sec=style.pause_after_sec if sub_idx == len(sub_clauses) - 1 else 0.14
+       )
+   ```
+
+---
+
+## Repository Layout
+
+- `config.example.toml` — Configuration template (copy to `config.toml`)
+- `prompts/` — Externalized system prompts (`foreground_system.txt`, `thinker_system.txt`)
+- `duplex_kit/` — Core library (TOML config, TextKV Brain, Thought Board, full-duplex runtime, `speech.cpp` ASR/TTS, lightweight prosody)
+- `server/` — OpenAI-compatible Realtime & REST API server (`python -m server`)
+- `ui/` — Standalone Web UI client (`python -m ui`)
+- `scripts/` — Windows (`start.ps1`) and Linux (`start.sh`) all-in-one launchers
+
+---
+
+## Quick Start
+
+### 1. Prepare Configuration
+```bash
+cp config.example.toml config.toml
+# Edit [llm] model_path / llama_dir in config.toml for your environment
+```
+
+### 2. Try Mock Mode (No GPU / Model Required)
+
+**Windows (PowerShell):**
 ```powershell
-# 1. Native-Audio Streaming KV (Gemma 4 E4B + mmproj)
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV
-
-# 2. Any Text-Only GGUF LLM (TEXT_ONLY + CPU SenseVoice ASR)
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -Model "$env:LOCALAPPDATA\DuplexKit\models\Qwen3-8B-Q4_K_M.gguf"
-
-# 3. Gemma 4 12B (no audio encoder) in TEXT_ONLY + ASR mode
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -StreamingKV -TextOnly -ModelSize 12B
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mock
 ```
 
-Open `http://127.0.0.1:8765` in your browser, configure your persona & voice on the Setup Screen, and proceed to the Full-Duplex Demo Studio.
+**Linux:**
+```bash
+./scripts/start.sh --mock
+```
 
-Lightweight mock mode (no GPU / models required):
+Once the `DuplexKit is READY!` banner appears, open `http://127.0.0.1:3000` in your browser.
+
+### 3. Run Full Single-Model Multi-Seq TextKV Stack
+
+**Windows (PowerShell):**
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start_web_ui.ps1 -Mock
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+**Linux:**
+```bash
+./scripts/start.sh
+```
+
+### 4. Run API Server & Web UI Independently
+```bash
+# API Server (:8000)
+python -m server --config config.toml
+
+# Standalone Web UI (:3000)
+python -m ui --config config.toml
 ```
 
 ---
 
-## Testing & Evaluation
+## API Endpoints (`server/`)
 
-- **Unit & Integration Tests (no model required)**:
-  ```powershell
-  python scripts/test_kv_adapter.py
-  ```
-- **6-Scenario Full-Duplex Audio Evaluation**:
-  ```powershell
-  python scripts/eval_streaming_kv_full.py
-  ```
-- **Model Profile Calibration**:
-  ```powershell
-  python scripts/calibrate_kv_profile.py --help
-  ```
-- **AI-to-AI Autonomous Full-Duplex Demo (1 shared model / `n_seq_max=4`)**:
-  ```powershell
-  python scripts/record_ai_to_ai_demo.py
-  ```
-
----
-
-## Notes & Caveats
-
-- **VRAM**: `Gemma 4 E4B Q8_0 + BF16 mmproj` + `speech.cpp` uses ~12.5–13.5 GB VRAM (fits comfortably on 16 GB GPUs). Use `Q4_K_M` on 8–12 GB GPUs.
-- **Echo Cancellation**: Use a headset or keep browser AEC enabled when using speakers.
-- **Windows OpenMP**: Running `streaming_kv_server.py` in its default standalone process avoids OpenMP conflicts; for in-process scripts mixing `numpy`/`torch` with `duplex.dll`, set `KMP_DUPLICATE_LIB_OK=TRUE`.
-
----
-
-## Related Projects
-
-- **[duplex.cpp](https://github.com/pic-jpn/duplex.cpp)** — Native C/C++ Streaming KV shim
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — GGUF inference engine & `mtmd` multimodal audio encoder
-- **[speech.cpp](https://github.com/nyosegawa/speech.cpp)** — Fast native TTS server (runs Irodori-TTS v5)
-- **[Irodori-TTS](https://github.com/Aratako/Irodori-TTS)** — Japanese zero-shot TTS model (including [`dena-ai/Irodori-TTS-v5-Small-PDD-2step`](https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step))
-- **[Moshi (Kyutai Labs)](https://github.com/kyutai-labs/moshi)** — Pioneering end-to-end full-duplex spoken dialogue model
-- **[Voice Activity Projection (VAP)](https://github.com/ErikEkstedt/VoiceActivityProjection)** — Real-time turn-taking prediction research
+| Endpoint | Protocol | Description |
+|---|---|---|
+| `/v1/realtime` | WebSocket | OpenAI Realtime API compatible (24kHz PCM16 duplex + `duplex.*` extension events) |
+| `/v1/models` | GET | OpenAI-compatible loaded model list |
+| `/v1/chat/completions` | POST | OpenAI-compatible Chat Completions (SSE streaming supported, runs on `seq_id=2`) |
+| `/v1/duplex/info` | GET | Session setup metadata & speaker presets |
+| `/v1/duplex/config` | GET / POST | Inspect runtime parameters with descriptions, apply live, or save to `config.toml` |
+| `/v1/duplex/voices` | POST | Upload reference WAV for zero-shot voice cloning |
+| `/health` | GET | Health check |

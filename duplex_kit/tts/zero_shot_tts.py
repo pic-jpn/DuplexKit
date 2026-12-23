@@ -17,9 +17,9 @@ from typing import Any, Deque, Iterator, Optional, Sequence, Tuple, Union
 
 import torch
 
-from ..audio.streaming_ear import AudioNormalizer
-from ..llm.backends import SpeechStyleDirective
-from ..models.config import DuplexKitConfig
+from ..audio.audio_utils import AudioNormalizer
+from ..config import DuplexKitConfig
+from ..llm.clause_parser import SpeechStyleDirective
 
 
 @dataclass
@@ -414,10 +414,23 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
     _STYLE_TO_INSTRUCTIONS = {
         "natural": None,
         "cheerful": "明るく親しみやすい自然な会話調",
+        "excited": "嬉しそうで弾むような明るい会話調",
+        "surprised": "驚いたように少し抑揚をつけて親しみやすい会話調",
         "gentle": "優しく穏やかで落ち着いた口調",
         "calm": "落ち着いて丁寧な口調",
         "apologetic": "申し訳なさそうに丁寧で控えめな口調",
         "empathetic": "共感的で温かく寄り添う口調",
+    }
+
+    _STYLE_TENSION_INSTRUCTIONS = {
+        ("natural", "high"): "明るくテンポよく自然な会話調",
+        ("natural", "low"): "穏やかで落ち着いた自然な会話調",
+        ("cheerful", "high"): "元気で明るく弾むような親しみやすい会話調",
+        ("cheerful", "low"): "穏やかに微笑むような優しい会話調",
+        ("excited", "high"): "とても嬉しそうで生き生きと弾むような会話調",
+        ("surprised", "high"): "ハッと驚いたように抑揚のある自然な会話調",
+        ("gentle", "low"): "静かにそっと寄り添うように優しく穏やかな口調",
+        ("empathetic", "low"): "落ち着いた低いトーンで温かく丁寧に寄り添う口調",
     }
 
     _PRESET_VOICE_CAPTIONS = {
@@ -433,6 +446,8 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         default_voice: str = "sample_voice",
         sample_rate: int = 24000,
         timeout_sec: float = 30.0,
+        send_style_instructions_with_ref: bool = False,
+        asr_model: str = "",
     ):
         super().__init__(
             endpoint_url=endpoint_url,
@@ -441,6 +456,8 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
             timeout_sec=timeout_sec,
         )
         self.default_voice = default_voice
+        self.send_style_instructions_with_ref = bool(send_style_instructions_with_ref)
+        self.asr_model = str(asr_model or "").strip()
         self._active_ref_digest: str = ""
         self._voice_switch_lock = threading.Lock()
 
@@ -467,7 +484,7 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
             if self._active_ref_digest == digest and self.default_voice == vname:
                 return vname
             win_wav = self._to_windows_path(str(p))
-            mgr_script = Path(__file__).resolve().parents[2] / "scripts" / "manage_win_speech_cpp.ps1"
+            mgr_script = Path(__file__).resolve().parents[2] / "scripts" / "manage_speech_cpp.ps1"
             win_script = self._to_windows_path(str(mgr_script))
             port = self._parsed_url.port or 7860
             ps_exe = "powershell" if Path("C:/Windows").exists() else "powershell.exe"
@@ -486,6 +503,8 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
                 "-VoiceName",
                 vname,
             ]
+            if self.asr_model:
+                cmd += ["-AsrModel", self.asr_model]
             proc = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -525,22 +544,34 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         seed_offset: int = 0,
     ) -> torch.Tensor:
         del num_steps
+        st = style or SpeechStyleDirective()
+        st_name = st.style.strip().lower()
+        u_tension = getattr(st, "user_tension", "mid") or "mid"
+        keep_excl = bool(
+            getattr(st, "preserve_exclamation", False)
+            or st_name in ("excited", "surprised")
+            or (st_name == "cheerful" and u_tension == "high")
+        )
+
         clean_text = text.strip()
-        clean_text = re.sub(r"[！!]+", "。", clean_text)
+        if keep_excl:
+            clean_text = re.sub(r"[！!]{2,}", "！", clean_text)
+        else:
+            clean_text = re.sub(r"[！!]+", "。", clean_text)
         clean_text = re.sub(r"[、,]{2,}", "、", clean_text)
         clean_text = re.sub(r"。{2,}", "。", clean_text)
         clean_text = clean_text.strip()
         if not clean_text:
             return torch.zeros(1, 1, int(0.08 * self.sample_rate))
 
-        st = style or SpeechStyleDirective()
         eff_seed = int(speaker.seed) + int(seed_offset)
         allow_cache = bool(use_cache and seed_offset == 0)
         has_ref = bool(speaker.ref_wav_base64 or speaker.ref_wav_path)
         voice_caption = None if has_ref else self._PRESET_VOICE_CAPTIONS.get(speaker.speaker_id)
         eff_voice = "none" if voice_caption else self.default_voice
 
-        cache_k = (f"{speaker.cache_key}:{eff_voice}", clean_text, st.style, round(st.duration_scale, 2), 2)
+        cache_style_key = f"{st_name}:{u_tension}:{'!' if keep_excl else '.'}"
+        cache_k = (f"{speaker.cache_key}:{eff_voice}", clean_text, cache_style_key, round(st.duration_scale, 2), 2)
         if allow_cache:
             cached_wav = self._cache_get(cache_k)
             if cached_wav is not None:
@@ -559,9 +590,12 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         speed = round(1.0 / max(0.5, float(st.duration_scale)), 3)
         if abs(speed - 1.0) >= 0.01:
             payload_dict["speed"] = max(0.5, min(2.0, speed))
-        instr = self._STYLE_TO_INSTRUCTIONS.get(st.style.strip().lower())
-        if instr:
-            payload_dict["instructions"] = instr
+        if (not has_ref) or self.send_style_instructions_with_ref:
+            instr = self._STYLE_TENSION_INSTRUCTIONS.get((st_name, u_tension))
+            if instr is None:
+                instr = self._STYLE_TO_INSTRUCTIONS.get(st_name)
+            if instr:
+                payload_dict["instructions"] = instr
 
         body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         wav_bytes = self._post_tts_json(body_bytes, background=background)
@@ -995,14 +1029,47 @@ class StreamingVocalCordBuffer:
                 num_frames = max(1, wav.numel() // self.samples_per_frame)
                 frames_2d = wav.view(num_frames, self.samples_per_frame)
 
-            # 文字を各発声フレームへ比例配分して紐付け (Barge-in時に何文字目まで発声したかを正確に記録)
+            # 文字を各発声フレームへモーラ重み付き＆有音区間基準で配分
+            # (漢字=1.8モーラ相当・読点=1.8・括弧=0.1 とし、発声完了側フレームに紐付けることで
+            #  Barge-in時に「まだ実際に声に出ていない単語」が既出扱いされるズレを防ぐ)
             clean_t = text.strip()
             speech_frames = max(1, num_frames - (pause_samples // self.samples_per_frame))
             char_per_frame = [""] * num_frames
             if clean_t:
-                n_chars = len(clean_t)
-                for c_idx, ch in enumerate(clean_t):
-                    f_idx = min(speech_frames - 1, (c_idx * speech_frames) // n_chars)
+                # Active speech frame indices (skip leading/trailing silence inside TTS clip)
+                frame_rms = torch.sqrt(torch.mean(frames_2d[:speech_frames] * frames_2d[:speech_frames], dim=1) + 1e-12)
+                active_idx = [idx for idx in range(speech_frames) if float(frame_rms[idx].item()) >= 0.008]
+                if active_idx:
+                    start_f = active_idx[0]
+                    end_f = active_idx[-1]
+                else:
+                    start_f = 0
+                    end_f = speech_frames - 1
+                span_f = max(1, end_f - start_f + 1)
+
+                weights: List[float] = []
+                for ch in clean_t:
+                    code = ord(ch)
+                    if ch in "「」『』（）()【】":
+                        w = 0.15
+                    elif ch in "、，,":
+                        w = 1.8
+                    elif ch in "。！？!?…":
+                        w = 2.0
+                    elif ch in "ゃゅょぁぃぅぇぉャュョァィゥェォ":
+                        w = 0.5
+                    elif 0x4E00 <= code <= 0x9FFF:  # Kanji (~1.8 morae on average)
+                        w = 1.8
+                    else:
+                        w = 1.0
+                    weights.append(w)
+                total_w = sum(weights) or 1.0
+                cum_w = 0.0
+                for ch, w in zip(clean_t, weights):
+                    cum_w += w
+                    # Map to the frame where this character finishes being spoken (conservative end-edge)
+                    rel = min(span_f - 1, int(math.floor((cum_w / total_w) * span_f)))
+                    f_idx = min(speech_frames - 1, start_f + rel)
                     char_per_frame[f_idx] += ch
 
             clause_id = 0
@@ -1104,19 +1171,13 @@ class StreamingVocalCordBuffer:
 
 
 def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
-    """設定に応じたゼロショット声帯バックエンドを生成するファクトリ関数."""
-    if config.tts_backend == "formant_mock":
+    """Create the TTS backend from DuplexKitConfig (speech.cpp or mock)."""
+    if config.mock:
         return ProceduralFormantTTSBackend(sample_rate=config.sample_rate)
-    if config.tts_backend == "speech_cpp":
-        return SpeechCppZeroShotTTSBackend(
-            endpoint_url=config.speech_cpp_endpoint_url,
-            default_voice=config.speech_cpp_voice,
-            sample_rate=config.sample_rate,
-        )
-    if config.tts_backend == "http":
-        return HTTPZeroShotTTSBackend(
-            endpoint_url=config.tts_endpoint_url,
-            sample_rate=config.sample_rate,
-            default_steps=config.irodori_steps,
-        )
-    return WSLIrodoriZeroShotTTSBackend(config=config, auto_start_server=True)
+    return SpeechCppZeroShotTTSBackend(
+        endpoint_url=config.speech_cpp_endpoint_url,
+        default_voice=config.speech_cpp_voice,
+        sample_rate=config.sample_rate,
+        send_style_instructions_with_ref=config.tts.send_style_instructions_with_ref,
+        asr_model=config.asr.model,
+    )

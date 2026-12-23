@@ -1,0 +1,141 @@
+# =============================================================================
+# DuplexKit Configuration (Single-Model Multi-Seq TextKV Reference Implementation)
+#
+# Copy this file to `config.toml` and adjust paths/ports for your environment.
+# Environment variable overrides:
+#   DUPLEX_CONFIG_PATH      Path to config.toml
+#   DUPLEX_MODEL_PATH       Override [llm].model_path
+#   DUPLEX_LLAMA_DIR        Override [llm].llama_dir
+#   DUPLEX_ROCM_BIN         Override [llm].rocm_bin
+#   DUPLEX_ASR_ENDPOINT     Override [asr].endpoint_url
+#   DUPLEX_TTS_ENDPOINT     Override [tts].endpoint_url
+#   DUPLEX_REF_WAV          Override [tts].ref_wav
+# =============================================================================
+
+[server]
+host = "0.0.0.0"
+port = 8000
+# Comma-separated or "*" for CORS
+cors_allow_origin = "*"
+# Enable server-side NLMS echo cancellation by default (disable when browser AEC is used)
+server_aec = false
+
+[ui]
+host = "127.0.0.1"
+port = 3000
+# Default API server base URL shown in the Web UI
+api_base_url = "http://127.0.0.1:8000"
+
+[llm]
+# Path to GGUF model (e.g. Gemma 4 12B Q4_K_M). Empty = auto-resolve under %LOCALAPPDATA%/DuplexKit/models or ~/.local/share/duplexkit/models
+model_path = ""
+# Directory containing llama.dll / libllama.so (and optional duplex_kv_shim)
+llama_dir = ""
+# Optional ROCm bin directory on Windows (e.g. "C:\\Program Files\\AMD\\ROCm\\7.2\\bin")
+rocm_bin = ""
+# Model KV profile ("auto" detects from GGUF metadata)
+profile = "auto"
+# Total KV cache context size shared across seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
+n_ctx = 6144
+# Number of GPU layers (-1 = all layers on GPU)
+n_gpu_layers = -1
+# Foreground sampling temperature
+temperature = 0.4
+# Max tokens per foreground turn
+max_new_tokens = 640
+
+[thinker]
+# Single-model multi-seq background Thinker (runs on seq_id=2 of the same loaded model)
+enabled = true
+# Enable reasoning/thinking tokens on seq_id=2
+enable_thinking = true
+# Provisional (mid-utterance) thinking token budget
+provisional_think_tokens = 72
+# Committed (post-turn memory distillation) thinking token budget
+committed_think_tokens = 128
+
+[asr]
+# OpenAI-compatible transcription endpoint (speech.cpp default)
+endpoint_url = "http://127.0.0.1:7860/v1/audio/transcriptions"
+# Model name (empty = auto-route to the recognition model loaded on speech.cpp)
+model = "nemotron-3.5-asr-streaming-0.6b-ja-dialogue"
+language = "ja"
+timeout_sec = 10.0
+
+[tts]
+# OpenAI-compatible speech synthesis endpoint (speech.cpp default)
+endpoint_url = "http://127.0.0.1:7860/v1/audio/speech"
+# speech.cpp TTS model and optional distilled codec decoder (used by launcher scripts)
+model = "irodori-tts-v5-pdd2"
+codec_decoder = "w384-48k"
+# Registered voice name on speech.cpp
+voice = "sample_voice"
+# Optional reference WAV for zero-shot voice cloning (relative to repo root or absolute)
+ref_wav = "voice/sample_voice.wav"
+# Default speaker preset ID from [[speakers]] below
+default_speaker_id = "spk_bright_assistant"
+# Send style instructions alongside reference WAV (false keeps reference voice timbre strictly consistent)
+send_style_instructions_with_ref = false
+
+[audio]
+# OpenAI Realtime API & DuplexKit native audio format: 24kHz mono PCM, 80ms frame = 1920 samples
+sample_rate = 24000
+frame_rate = 12.5
+crossfade_ms = 10.0
+# Lightweight pure-NumPy prosody & cadence analyzer
+enable_prosody = true
+
+[duplex]
+# VAD / Barge-in / Backchannel tuning
+vad_rms_threshold = 0.007
+barge_in_rms_threshold = 0.014
+barge_in_provisional_duck_gain = 0.82
+backchannel_gain = 0.72
+backchannel_max_duration_sec = 1.65
+backchannel_soft_duck_gain = 0.74
+first_clause_min_comma_len = 6
+second_clause_min_comma_len = 18
+comma_pause_after_sec = 0.06
+clause_batch_chars = 26
+# Max characters per single TTS synthesis call (keeps zero-shot reference voice stable on long replies)
+tts_max_clause_chars = 28
+
+# Streaming KV probe thresholds (can be refined by model profile calibration)
+chunk_frames = 3
+speak_prob_threshold = 0.75
+speak_prob_paused_threshold = 0.52
+short_turn_frames = 14
+bc_min_turn_frames = 11
+bc_cooldown_frames = 25
+bc_delta_abs_min = -3.8
+bc_delta_spike_min = 1.6
+overlap_start_voiced_frames = 3
+overlap_int_threshold = 0.20
+overlap_max_hold_frames = 5
+overlap_yield_voiced_frames = 6
+mic_target_rms = 0.075
+mic_max_gain = 1.8
+
+[prompts]
+foreground_system = "prompts/foreground_system.txt"
+thinker_system = "prompts/thinker_system.txt"
+
+[[speakers]]
+id = "spk_bright_assistant"
+label = "明るいアシスタント (アイ)"
+persona = "あなたは明るく親しみやすい標準語を話すAIアシスタント『アイ』です。自然なテンポで相槌を打ち、わかりやすく丁寧に応答します。"
+
+[[speakers]]
+id = "spk_polite_butler"
+label = "丁寧な執事"
+persona = "あなたは礼儀正しく落ち着いた執事AIです。常に丁寧な敬語で、的確かつ分かりやすく応答します。"
+
+[[speakers]]
+id = "spk_energetic_tutor"
+label = "元気なチューター"
+persona = "あなたは元気で励まし上手な学習チューターAIです。相手のペースに合わせて明るく分かりやすく説明します。"
+
+[[speakers]]
+id = "spk_calm_operator"
+label = "落ち着いたオペレーター"
+persona = "あなたは穏やかで落ち着いた案内オペレーターAIです。安心感のあるトーンで分かりやすく丁寧に答えます。"

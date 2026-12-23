@@ -1,0 +1,2832 @@
+"""
+Model-Agnostic Streaming KV Full-Duplex Brain & Keep-Alive HTTP/SSE Server.
+
+Uses the 2-layer adapter architecture:
+  - Layer 1 (`kv_driver.py`): C/C++ ABI shim (`duplex_kv_shim`) or direct ctypes fallback
+    over `llama` + `mtmd`, transparently handling both stateful streaming audio encoders
+    (`mtmd_audio_stream`) and non-causal re-encode audio encoders.
+  - Layer 2 (`kv_profiles.py`): GGUF metadata auto-detection + per-family model profiles
+    (chat templates, audio markers, thinking-block suppression, and calibration thresholds).
+
+Can be used either:
+  - In-process directly from `StreamingKVDuplexEngine(kv_brain=brain)` (zero HTTP/base64 overhead)
+  - As a standalone Keep-Alive HTTP/SSE server (`python -m duplex_kit.llm.streaming_kv_server`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import codecs
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+from pathlib import Path
+import re
+import socket
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+import numpy as np
+
+from duplex_kit.audio.prosody_lite import ProsodySnapshot, StreamingProsodyTracker
+from duplex_kit.audio.speech_cpp_asr import DEFAULT_SPEECH_CPP_ASR_ENDPOINT, SpeechCppASR
+from duplex_kit.config import DuplexKitConfig, REPO_ROOT
+from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, create_kv_driver
+from duplex_kit.llm.kv_profiles import (
+    ModelKVProfile,
+    ThoughtStreamFilter,
+    resolve_model_profile,
+)
+
+_DEFAULT_FOREGROUND_PROMPT_PATH = REPO_ROOT / "prompts" / "foreground_system.txt"
+
+
+def load_default_foreground_system_template() -> str:
+    if _DEFAULT_FOREGROUND_PROMPT_PATH.is_file():
+        return _DEFAULT_FOREGROUND_PROMPT_PATH.read_text(encoding="utf-8").strip()
+    return "{persona_prompt}"
+
+
+_LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "DuplexKit"
+DEFAULT_ROCM_BIN = os.environ.get("DUPLEX_ROCM_BIN", "")
+DEFAULT_LLAMA_DIR = os.environ.get("DUPLEX_LLAMA_DIR", str(_LOCAL_APP_DATA / "llama-rocm"))
+
+
+# ---------------------------------------------------------------------------
+# System Prompts (Context-Aware 2-Tier Backchannels + Expressive Spoken Flow)
+# ---------------------------------------------------------------------------
+TURN_SYSTEM_TEMPLATE = """{persona_prompt}
+
+あなたはリアルタイム全二重音声対話AIです。ユーザーの音声・発話と声のニュアンスが少しずつ届きます。
+今の時点で自分がどう振る舞うべきかを、先頭の1文字タグだけで即座に判定してください。
+
+タグの定義:
+- [W] まだユーザーが話している途中、または接続表現・言い淀み・語尾伸び（「〜んだけど」「〜て」「えーっと」等）の途中で続きを待つべき。
+- [B] ユーザーの話は続いているが、今ちょうど自然な相槌や短い共感リアクションを挟むと心地よい切れ目。
+- [S] ユーザーの発話・質問が文脈的にも語尾的にも完結した。または `[物を落とした音]` `[何かが割れた音]` `[大きな物音]` `[くしゃみ]` `[大きなため息]` 等、人間同士の会話として自然に声をかけるべき非言語イベントが起きたとき。すぐに応答本文を話し始めるべき。
+- [I] 無音・環境雑音、または `[タイピング音]` `[クリック音]` `[時計の音]` 等、今わざわざ話しかける必要のない物音のみ。
+
+出力ルール:
+- [B] を選んだら直後に「」で囲み、必要に応じて先頭にトーンタグ1つを付けて直前の発話内容・感情に自然にかみ合う2〜6文字の相槌だけを出す。相手が条件・質問・依頼を話している途中なら話の腰を折らないニュートラルな促し（「うんうん」「はい」「ええ」「なるほど」）を選び、相手が楽しい予定や体験・感想を述べた時だけ短い共感（「いいですね」「そうなんですね」）を返すこと。同じ表現を連続で使わず、質問への本編回答や主導権奪取はしない。
+- [S] を選んだら直後に「」で囲み、発話内容とユーザーの感情・テンションに合わせて**必ず先頭にトーンタグ1つ**（[C]=明るい / [H]=嬉しい・高揚 / [X]=驚き / [G]=優しい / [E]=共感・労い / [A]=謝罪・控えめ / [N]=自然）を付け（例: `[H]わあ、すごいね！本当におめでとう！`、`[E]そっか、それは大変だったね。`、`[X]あ、大丈夫？何か落とした？`）、人間同士の自然な話し言葉で簡潔に応答する（1〜3文、詳しい説明を求められた時は3〜5文）。文の途中で感情が変わる場合は文節頭にもタグを付けてよい。ユーザーの発言をそのままオウム返し・引用せず、必ずAI自身の返答を話すこと。
+  ・入力末尾に `（感情:... / テンション:...）` や `[○○の音]` が付いている場合、それは耳モジュールが検知した声の感情・テンションや非言語音イベントです。タグ表記自体は絶対に口に出さず、自然な気遣いやトーン合わせに活かしてください（例: `[物を落とした音]` には `[X]あ、大丈夫？何か落としちゃった？`、`感情:悲しそう` には `[E]` や `[G]` で寄り添う等）。
+  ・聴取中に相槌を打った直後は同じ感嘆詞を繰り返さず、自然な話し言葉で滑らかに応答本編に入る。思考過程・説明文・括弧書きのト書きやメタ注釈は一切出力せず、そのまま声に出して自然な話し言葉だけを返す。
+  ・入力末尾や履歴に `[memo: ...]` という内部メモが付いている場合、それは裏側の思考モデル（Thinker）が整理した要点・方針メモです。メモの存在自体には絶対に触れず、自身の出力にも `[memo:` を含めない。`要点:` に具体的な名前や候補がある場合は必ずそれを優先して自然な話し言葉で答えること。ただし直前のユーザー音声の具体的な質問・要望と少しでも食い違う場合は `[memo]` を無視し、ユーザー音声に正確に答えること。
+  ・直前の自分の発話が途中で中断されている場合、実際に声に出した部分だけを「すでに伝えた内容」として正確に扱い、まだ話していない候補や続きを「紹介済み」として捏造しないこと。既出内容を聞かれたら実際に話した分だけを簡潔に答え、必要なら残りの案内を提案して自然に続けること。"""
+
+_BC_LEADING_TONE_RE = re.compile(r"^\s*\[([CHXGEANchxgean])\]\s*")
+_BC_TONE_TO_STYLE = {
+    "C": "cheerful",
+    "H": "excited",
+    "X": "surprised",
+    "G": "gentle",
+    "E": "empathetic",
+    "A": "apologetic",
+    "N": "natural",
+}
+_BC_DISALLOWED_MAIN_RE = re.compile(
+    r"(?:私は|僕は|わたしは|ますよ|ですよ|ください|しましょう|いたします|お調べ|おすすめ|でしょうか|<tool_call)"
+)
+
+
+def _format_tools_prompt_section(tools: Optional[List[Dict[str, Any]]]) -> str:
+    if not tools:
+        return ""
+    lines = [
+        "",
+        "利用可能な外部ツール:",
+    ]
+    for t in tools:
+        name = str(t.get("name", "")).strip()
+        desc = str(t.get("description", "")).strip()
+        params = json.dumps(t.get("parameters", {}), ensure_ascii=False)
+        if name:
+            lines.append(f"- {name}: {desc} / 引数JSON: {params}")
+    lines.extend(
+        [
+            "",
+            "ツール呼び出しルール:",
+            "- ユーザーが天気予報・ゲームのクラフトレシピや攻略情報など、外部ツールで調べるべき情報を求めた場合のみ、[S]「...」の中で最初に短い一言（例: ちょっと調べてみるね！）を言った直後に `<tool_call>{\"name\": \"ツール名\", \"arguments\": {...}}</tool_call>` を出力する。",
+            "- 例: [S]「ちょっと調べてみるね！<tool_call>{\"name\": \"lookup_minecraft\", \"arguments\": {\"query\": \"オノ\"}}</tool_call>」",
+            "- 通常の雑談やツールが不要な質問では絶対に `<tool_call>` を出力しない。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+class _ToolCallStreamInterceptor:
+    """
+    Separates spoken text from `<tool_call>{...}</tool_call>` inside a streaming response.
+    Text before `<tool_call>` is emitted immediately for zero-latency TTS;
+    once `</tool_call>` closes, emits a parsed tool_call dict.
+    """
+
+    _OPEN = "<tool_call>"
+    _CLOSE = "</tool_call>"
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_call: bool = False
+        self._call_buf: str = ""
+        self.parsed_calls: List[Dict[str, Any]] = []
+
+    def feed(self, text: str) -> Tuple[str, List[Dict[str, Any]]]:
+        if not text:
+            return "", []
+        emitted_parts: List[str] = []
+        new_calls: List[Dict[str, Any]] = []
+
+        if self._in_call:
+            self._call_buf += text
+        else:
+            self._buf += text
+
+        while True:
+            if not self._in_call:
+                idx = self._buf.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        emitted_parts.append(self._buf[:idx])
+                    self._call_buf = self._buf[idx + len(self._OPEN) :]
+                    self._buf = ""
+                    self._in_call = True
+                    continue
+                # Hold back any suffix that could be a partial "<tool_call>" prefix
+                hold = 0
+                max_k = min(len(self._buf), len(self._OPEN) - 1)
+                for k in range(max_k, 0, -1):
+                    if self._OPEN.startswith(self._buf[-k:]):
+                        hold = k
+                        break
+                if hold > 0:
+                    safe = self._buf[:-hold]
+                    if safe:
+                        emitted_parts.append(safe)
+                    self._buf = self._buf[-hold:]
+                else:
+                    if self._buf:
+                        emitted_parts.append(self._buf)
+                        self._buf = ""
+                break
+            else:
+                end_idx = self._call_buf.find(self._CLOSE)
+                if end_idx == -1:
+                    break
+                raw_json = self._call_buf[:end_idx].strip()
+                rest = self._call_buf[end_idx + len(self._CLOSE) :]
+                self._call_buf = ""
+                self._in_call = False
+                parsed = self._parse_tool_json(raw_json)
+                if parsed is not None:
+                    self.parsed_calls.append(parsed)
+                    new_calls.append(parsed)
+                if rest:
+                    self._buf += rest
+                    continue
+                break
+
+        return "".join(emitted_parts), new_calls
+
+    def flush(self) -> Tuple[str, List[Dict[str, Any]]]:
+        new_calls: List[Dict[str, Any]] = []
+        if self._in_call and self._call_buf.strip():
+            parsed = self._parse_tool_json(self._call_buf.strip())
+            if parsed is not None:
+                self.parsed_calls.append(parsed)
+                new_calls.append(parsed)
+            self._call_buf = ""
+            self._in_call = False
+        rem = self._buf
+        self._buf = ""
+        return rem, new_calls
+
+    @staticmethod
+    def _parse_tool_json(raw: str) -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        s = raw.strip()
+        # Extract outermost JSON object if extra characters surround it
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if m:
+            s = m.group(0)
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        name = str(obj.get("name", "")).strip()
+        args = obj.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        if not name:
+            return None
+        return {"name": name, "arguments": args}
+
+OVERLAP_SYSTEM_PROMPT = """あなたは全二重音声対話AIのオーバーラップ制御器です。
+AIが現在発話している最中に、ユーザーの音声がリアルタイムに少しずつ入ってきます。
+AIがすでに話した内容と、これから話す予定の内容、そして入ってきたユーザー音声をもとに、今とるべき行動を先頭1文字タグで即座に選んでください。
+
+タグの定義:
+- [C] CONTINUE: ユーザーの声は相槌・同意・短いリアクション（「うん」「うんうん」「なるほど」「なるほどね」「へえ」「へへ」「はい」「そっか」「たしかに」「そうですね」「すごい」等）・`[笑い声]`・`[タイピング音]`・小さな物音・無音のみ。AIは絶対に中断せずそのまま話し続ける。
+- [H] HOLD: ユーザーが何か言いかけているごく最初の断片（「あ、」「えっと」「あの…」等）だけでまだ内容が分からない、または突発的な物音で一瞬様子を見るべきとき。
+- [Y] YIELD: 明確な制止（「待って」「止めて」）・謝罪からの割り込み（「あ、ごめん」「すみません」）・質問・依頼・新しい話題・訂正など、相槌ではない本格的な割り込み。AIは即座に話を止めてユーザーにターンを譲る。
+- [T] STEER: ユーザーがAIの今の説明に対して短い条件補足（「もう少し短く」「ゆっくり」等）を言い終えたケース、または `[物を落とした音]` `[何かが割れた音]` `[大きな物音]` `[くしゃみ]` 等に対して一言気遣い（「あ、大丈夫？」等）を挟んで軌道修正すべきとき。質問や新しい話題・ツール検索が必要な要望には [T] ではなく [Y] を選ぶこと。
+
+[T] を選んだ場合のみ、直後に「」で囲んだ軌道修正の日本語応答（1〜2文）だけを出力してください（例: [T]「わかりました、手短にまとめますね。」）。思考過程や説明文は一切書かないでください。"""
+
+
+# ---------------------------------------------------------------------------
+# Strategy Layer: Capability-Driven Turn Input Feeders (Audio vs ASR->Text)
+# ---------------------------------------------------------------------------
+class _BaseTurnInputFeeder:
+    """Mode-specific turn input strategy selected automatically from caps.input_mode."""
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        raise NotImplementedError
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        """Returns (new_pos, n_emitted_or_changed, extra_meta)."""
+        raise NotImplementedError
+
+    def end_turn(self, seq_id: int) -> None:
+        raise NotImplementedError
+
+    def last_text(self, seq_id: int) -> str:
+        return ""
+
+
+class _AudioTurnInputFeeder(_BaseTurnInputFeeder):
+    """Handles AUDIO_STREAM (Gemma 4) and AUDIO_BATCH (non-streaming audio encoder)."""
+
+    def __init__(self, driver: BaseKVDriver):
+        self.driver = driver
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        return self.driver.audio_begin(
+            seq_id=seq_id,
+            start_pos=start_pos,
+            step_ms=step_ms,
+            audio_open_prefix=open_prefix,
+        )
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        new_pos, n_rows = self.driver.audio_push_and_sync(
+            seq_id=seq_id,
+            pcm_f32_bytes=pcm_f32_bytes,
+            current_pos=current_pos,
+        )
+        return new_pos, n_rows, {}
+
+    def end_turn(self, seq_id: int) -> None:
+        self.driver.audio_end(seq_id)
+
+
+class _TextTurnInputFeeder(_BaseTurnInputFeeder):
+    """
+    Handles TEXT_ONLY mode (Streaming ASR -> LCP incremental Text KV).
+    Includes breath-aligned clause pinning so long monologues (>5.2s) never accumulate
+    unbounded ASR re-transcription latency while keeping pinned KV tokens 100% immutable.
+    """
+
+    def __init__(
+        self,
+        driver: BaseKVDriver,
+        sample_rate: int = 16000,
+        asr_transcribe_fn: Optional[Callable[[bytes, int], str]] = None,
+        pin_min_window_sec: float = 2.6,
+        pin_tail_silence_rms: float = 0.018,
+    ):
+        self.driver = driver
+        self.sample_rate = int(sample_rate or 16000)
+        self.asr_transcribe_fn = asr_transcribe_fn
+        self.pin_min_window_sec = float(pin_min_window_sec)
+        self.pin_tail_silence_rms = float(pin_tail_silence_rms)
+        self._pcm_accum: Dict[int, bytearray] = {}
+        self._pinned_prefixes: Dict[int, str] = {}
+        self._last_texts: Dict[int, str] = {}
+
+    def begin_turn(self, seq_id: int, start_pos: int, step_ms: int, open_prefix: str) -> int:
+        self._pcm_accum[seq_id] = bytearray()
+        self._pinned_prefixes[seq_id] = ""
+        self._last_texts[seq_id] = ""
+        return self.driver.text_begin(
+            seq_id=seq_id,
+            start_pos=start_pos,
+            text_open_prefix=open_prefix,
+        )
+
+    def _maybe_pin_at_breath_pause(self, seq_id: int, acc: bytes, seg_text: str, full_text: str) -> bool:
+        """
+        If the active unpinned PCM window is >= `pin_min_window_sec` and currently ends in
+        >= 160ms of breath silence, pin `full_text` and trim `_pcm_accum` to a 120ms silence
+        lead-in so subsequent speech segments transcribe in ~25-40ms on `speech.cpp`.
+        """
+        if len(seg_text) < 6:
+            return False
+        min_bytes = int(self.sample_rate * 4 * self.pin_min_window_sec)
+        tail_samples = max(160, int(round(self.sample_rate * 0.10)))
+        tail_bytes = tail_samples * 4
+        if len(acc) < max(min_bytes, tail_bytes * 2):
+            return False
+        tail_arr = np.frombuffer(acc[-tail_bytes:], dtype=np.float32)
+        tail_rms = float(np.sqrt(np.mean(np.square(tail_arr, dtype=np.float64)) + 1e-12))
+        if tail_rms >= self.pin_tail_silence_rms:
+            return False
+        lead_bytes = max(4, int(round(self.sample_rate * 0.12)) * 4)
+        self._pinned_prefixes[seq_id] = full_text
+        self._pcm_accum[seq_id] = bytearray(acc[-lead_bytes:])
+        return True
+
+    def push_and_sync(
+        self,
+        seq_id: int,
+        current_pos: int,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Tuple[int, int, Dict[str, Any]]:
+        pinned = self._pinned_prefixes.get(seq_id, "")
+        clause_pinned = False
+        if text is None:
+            if pcm_f32_bytes:
+                buf = self._pcm_accum.setdefault(seq_id, bytearray())
+                buf.extend(pcm_f32_bytes)
+            if self.asr_transcribe_fn is None:
+                raise RuntimeError(
+                    "TEXT_ONLY mode requires either explicit `text` input or an `asr_transcribe_fn`."
+                )
+            acc = bytes(self._pcm_accum.get(seq_id, b""))
+            seg_text = (self.asr_transcribe_fn(acc, self.sample_rate) or "").strip()
+            if pinned and seg_text:
+                sep = "" if pinned.endswith(("、", "。", "！", "？", "!", "?", "，", " ")) else "、"
+                resolved_text = f"{pinned}{sep}{seg_text}"
+            else:
+                resolved_text = pinned or seg_text
+            if seg_text:
+                clause_pinned = self._maybe_pin_at_breath_pause(seq_id, acc, seg_text, resolved_text)
+        else:
+            resolved_text = text.strip()
+
+        if not resolved_text:
+            return current_pos, 0, {"asr_text": "", "n_reused": 0, "n_decoded": 0}
+
+        new_pos, n_reused, n_decoded = self.driver.text_sync(
+            seq_id=seq_id,
+            text=resolved_text,
+            current_pos=current_pos,
+        )
+        self._last_texts[seq_id] = resolved_text
+        # Report positive rows whenever we have non-empty text so Logit Probe runs even if
+        # ASR hypothesis stabilized (n_decoded == 0) and caller wants to re-probe.
+        n_rows = n_decoded if n_decoded > 0 else max(1, n_reused)
+        meta: Dict[str, Any] = {
+            "asr_text": resolved_text,
+            "n_reused": int(n_reused),
+            "n_decoded": int(n_decoded),
+        }
+        if clause_pinned:
+            meta["clause_pinned"] = True
+        return new_pos, n_rows, meta
+
+    def end_turn(self, seq_id: int) -> None:
+        self.driver.text_end(seq_id)
+        self._pcm_accum.pop(seq_id, None)
+        self._pinned_prefixes.pop(seq_id, None)
+
+    def last_text(self, seq_id: int) -> str:
+        return self._last_texts.get(seq_id, "")
+
+
+# ---------------------------------------------------------------------------
+# Core Model-Agnostic Streaming KV Brain
+# ---------------------------------------------------------------------------
+class _PriorityRLock:
+    """Reentrant lock where foreground (seq_id=0/1) preempts background (seq_id=2) between micro-steps."""
+
+    def __init__(self, inner: Optional[threading.RLock] = None) -> None:
+        self._inner = inner if inner is not None else threading.RLock()
+        self._cond = threading.Condition(threading.Lock())
+        self._fg_waiters: int = 0
+        self._fg_paused: bool = False
+
+    def set_background_paused(self, paused: bool) -> None:
+        with self._cond:
+            self._fg_paused = bool(paused)
+            if not self._fg_paused and self._fg_waiters == 0:
+                self._cond.notify_all()
+
+    def __enter__(self) -> "_PriorityRLock":
+        with self._cond:
+            self._fg_waiters += 1
+        self._inner.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._inner.release()
+        finally:
+            with self._cond:
+                self._fg_waiters = max(0, self._fg_waiters - 1)
+                if self._fg_waiters == 0 and not self._fg_paused:
+                    self._cond.notify_all()
+
+    @property
+    def has_fg_waiters(self) -> bool:
+        return self._fg_waiters > 0 or self._fg_paused
+
+    @contextmanager
+    def background(self) -> Iterator[None]:
+        """Low-priority lock slice for seq_id=2: yields whenever foreground needs the GPU or is speaking."""
+        while True:
+            with self._cond:
+                while self._fg_waiters > 0 or self._fg_paused:
+                    self._cond.wait(timeout=0.02)
+            if self._inner.acquire(timeout=0.02):
+                break
+        try:
+            yield
+        finally:
+            self._inner.release()
+
+
+class StreamingKVBrain:
+    def __init__(
+        self,
+        model_path: str = "",
+        mmproj_path: str = "",
+        llama_dir: str = DEFAULT_LLAMA_DIR,
+        rocm_bin: str = DEFAULT_ROCM_BIN,
+        n_ctx: int = 6144,
+        verbose: bool = False,
+        profile_name: str = "auto",
+        profile_json_path: str = "",
+        shim_path: str = "",
+        prefer_c_shim: bool = True,
+        driver: Optional[BaseKVDriver] = None,
+        profile: Optional[ModelKVProfile] = None,
+        n_seq_max: int = 3,
+        seq_main: int = 0,
+        seq_ovl: int = 1,
+        seq_think: int = 2,
+        enable_think_seq: bool = True,
+        driver_lock: Optional[threading.RLock] = None,
+        owns_driver: bool = True,
+        asr_transcribe_fn: Optional[Callable[[bytes, int], str]] = None,
+        asr_model_dir: str = "",
+        asr_backend: str = "speech_cpp",
+        asr_endpoint: str = "",
+        asr_language: str = "ja",
+        force_text_audio: bool = True,
+        enable_rolling_summary: bool = True,
+        max_vision_frames_in_kv: int = 2,
+        enable_prosody: bool = True,
+        system_template: Optional[str] = None,
+    ):
+        self.model_path = model_path
+        self.mmproj_path = ""  # TextKV-only reference implementation
+        self.n_ctx = int(n_ctx)
+        self._enable_think_seq = bool(enable_think_seq)
+        self._seq_think = int(seq_think)
+        self._n_seq_max = max(int(n_seq_max), (self._seq_think + 1) if self._enable_think_seq else int(n_seq_max))
+        self.n_ctx_seq = max(512, self.n_ctx // max(1, self._n_seq_max))
+        self.enable_rolling_summary = bool(enable_rolling_summary)
+        self.max_vision_frames_in_kv = max(1, int(max_vision_frames_in_kv))
+        self.enable_prosody = bool(enable_prosody)
+        self.system_template = (system_template or "").strip() or load_default_foreground_system_template()
+        self._seq_main = int(seq_main)
+        self._seq_ovl = int(seq_ovl)
+        self._owns_driver = bool(owns_driver and driver is None)
+        self._lock = _PriorityRLock(driver_lock)
+
+        t0 = time.perf_counter()
+        if driver is not None:
+            self.driver = driver
+        else:
+            extra_dirs = [rocm_bin] if rocm_bin and os.path.isdir(rocm_bin) else []
+            self.driver = create_kv_driver(
+                model_path=model_path,
+                mmproj_path=mmproj_path,
+                llama_dir=llama_dir,
+                extra_dll_dirs=extra_dirs,
+                shim_path=shim_path,
+                prefer_c_shim=prefer_c_shim,
+                n_ctx=n_ctx,
+                n_seq_max=self._n_seq_max,
+                n_gpu_layers=99,
+                swa_full=True,
+                verbose=verbose,
+            )
+
+        self.caps = self.driver.capabilities()
+        if getattr(self.caps, "n_ctx_seq", 0) > 0:
+            self.n_ctx_seq = int(self.caps.n_ctx_seq)
+        if getattr(self.caps, "n_ctx", 0) > 0:
+            self.n_ctx = int(self.caps.n_ctx)
+        if not self.caps.supports_partial_rollback:
+            raise RuntimeError(
+                f"Model '{self.caps.model_name or model_path}' (arch={self.caps.architecture}) "
+                "does not support partial KV rollback (llama_memory_seq_rm). "
+                "Pure Recurrent/SSM models require state-snapshot mode, which is not yet enabled."
+            )
+
+        self.profile = profile or resolve_model_profile(
+            self.caps,
+            model_path=model_path,
+            profile_name=profile_name,
+            profile_json_path=profile_json_path,
+        )
+
+        self.sample_rate = self.caps.sample_rate
+        self.input_mode = KVInputMode.TEXT_ONLY if force_text_audio else self.caps.input_mode
+        self.support_stream = (self.input_mode == KVInputMode.AUDIO_STREAM)
+        self.is_text_only = (self.input_mode == KVInputMode.TEXT_ONLY)
+        self.supports_vision = bool(self.caps.supports_vision)
+        self._asr_engine: Optional[Any] = None
+        self.asr_backend_name: str = ""
+        self.asr_model_name: str = ""
+
+        if self.is_text_only:
+            resolved_asr_fn = asr_transcribe_fn
+            if resolved_asr_fn is None:
+                try:
+                    ep = (asr_endpoint or DEFAULT_SPEECH_CPP_ASR_ENDPOINT).strip()
+                    self._asr_engine = SpeechCppASR(endpoint_url=ep, language=asr_language)
+                    resolved_asr_fn = self._asr_engine
+                    self.asr_backend_name = "speech_cpp"
+                    self.asr_model_name = self._asr_engine.detected_model
+                except Exception as exc:
+                    print(f"[StreamingKVBrain] speech.cpp ASR init skipped: {exc}")
+            self._feeder: _BaseTurnInputFeeder = _TextTurnInputFeeder(
+                self.driver,
+                sample_rate=self.sample_rate,
+                asr_transcribe_fn=resolved_asr_fn,
+            )
+        else:
+            self._feeder = _AudioTurnInputFeeder(self.driver)
+
+        # Resolve single-token tag IDs from the active model's tokenizer
+        self.turn_tags = self._resolve_tag_tokens(self.profile.turn_tag_chars, ("W", "B", "S", "I"))
+        self.overlap_tags = self._resolve_tag_tokens(self.profile.overlap_tag_chars, ("C", "H", "Y", "T"))
+        self.close_bracket_quote_tokens = self.driver.tokenize(
+            f"{self.profile.probe_close_bracket}{self.profile.quote_open}",
+            add_special=False,
+            parse_special=False,
+        )
+        self.probe_tokens = self.driver.tokenize(
+            self.profile.probe_suffix(self.support_stream),
+            add_special=False,
+            parse_special=True,
+        )
+        self.turn_end_tokens = self.driver.tokenize(
+            self.profile.assistant_suffix,
+            add_special=False,
+            parse_special=True,
+        )
+        # Pre-resolve exclamation / comma token IDs for gentle logit suppression on short continuers
+        self._bc_short_suppress_tids: Dict[int, float] = {}
+        for ch in ("！", "!", "、", ","):
+            for tid in self.driver.tokenize(ch, add_special=False, parse_special=False):
+                self._bc_short_suppress_tids[tid] = 6.0
+        # Suppress backchannel phrases prone to TTS speaker-timbre drift (e.g., 「へえ」「へぇ」「へぇ〜」)
+        self._bc_timbre_ban_tids: Dict[int, float] = {}
+        for banned_bc in ("へ", "へえ", "へぇ", "へぇ〜", "へー", "ヘ", "ヘエ", "ヘェ"):
+            self._bc_timbre_ban_tids.update(self._first_token_penalty(banned_bc, penalty=20.0))
+        self._bc_suppress_tids: Dict[int, float] = dict(self._bc_short_suppress_tids)
+        self._bc_first_suppress_tids: Dict[int, float] = {
+            **self._bc_short_suppress_tids,
+            **self._bc_timbre_ban_tids,
+        }
+
+        # Lightweight pure-NumPy prosody tracker for paralinguistic bridging in TEXT_ONLY mode
+        self._prosody = StreamingProsodyTracker(sample_rate=self.sample_rate)
+
+        # Session state
+        self.persona_prompt: str = "あなたは明るく親しみやすい日本語の音声対話AIです。"
+        self.tools_schema: List[Dict[str, Any]] = []
+        # TEXT_ONLY + fast CPU ASR uses snappy streaming cadence (240ms) rather than heavy audio re-encode (480ms)
+        self.step_ms: int = self.profile.effective_step_ms(self.support_stream or self.is_text_only)
+        self.pos0_sys: int = 0
+        self.pos0_turn_start: int = 0
+        self.pos0_ai_start: int = 0
+        self.pos0: int = 0
+        self.turn_audio_open: bool = False
+        self.turn_history: List[Tuple[str, str]] = []
+        self.rolling_summary: str = ""
+        self.compaction_count: int = 0
+        self._speak_abort_event = threading.Event()
+        self._steer_abort_event = threading.Event()
+        self._speak_gen_id: int = 0
+        self._is_speaking: bool = False
+        self._ai_turn_kind: str = "normal"
+        self._ai_turn_had_audio: bool = False
+        self._last_turn_interrupted_spoken: Optional[str] = None
+
+        # Live vision state (2-frame sliding window: 1 committed reference + 1 rolling latest slot)
+        self._latest_frame: Optional[Tuple[bytes, int, int, float]] = None
+        self._latest_frame_seq: int = 0
+        self._prev_vision_frame: Optional[Tuple[bytes, int, int, float]] = None
+        self._committed_vision_frames: int = 0
+        self._current_turn_has_vision: bool = False
+        self._kv_vision_open: bool = False
+        self._kv_vision_anchor_pos: Optional[int] = None
+        self._kv_vision_img_end_pos: Optional[int] = None
+        self._kv_vision_frame_seq: int = -1
+
+        self.pos1_sys: int = 0
+        self.pos1: int = 0
+        self.overlap_active: bool = False
+
+        # Background Thinker state on seq_id=self._seq_think (Thinking=ON, preemptive)
+        self.pos2_sys: int = 0
+        self.pos2: int = 0
+        self._think_sys_text: str = ""
+        self._think_gen_id: int = 0
+        self._think_abort_event = threading.Event()
+        self._think_op_lock = threading.Lock()
+
+        # Warmup & initialize default session
+        self.reset_session(self.persona_prompt, step_ms=self.step_ms)
+        if not self.is_text_only:
+            self.driver.warmup_audio(step_ms=self.step_ms)
+        print(
+            f"[StreamingKVBrain] ready in {(time.perf_counter()-t0)*1000:.0f} ms | "
+            f"driver={self.caps.driver_name} profile={self.profile.name} "
+            f"input_mode={self.input_mode} vision={self.supports_vision} sr={self.sample_rate} n_ctx={self.n_ctx} "
+            f"arch={self.caps.architecture or 'unknown'}"
+        )
+
+    def _resolve_tag_tokens(
+        self,
+        tag_chars: Tuple[str, str, str, str],
+        canonical_keys: Tuple[str, str, str, str],
+    ) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for key, ch in zip(canonical_keys, tag_chars):
+            toks = self.driver.tokenize(ch, add_special=False, parse_special=False)
+            if not toks:
+                raise RuntimeError(f"Tokenizer returned empty tokens for probe tag '{ch}'")
+            out[key] = toks[0]
+        return out
+
+    def get_profile_info(self) -> Dict[str, Any]:
+        return {
+            "profile": self.profile.name,
+            "driver": self.caps.driver_name,
+            "architecture": self.caps.architecture,
+            "model_name": self.caps.model_name or os.path.basename(self.model_path),
+            "input_mode": self.input_mode,
+            "sample_rate": self.sample_rate,
+            "supports_audio_stream": self.support_stream,
+            "supports_vision": self.supports_vision,
+            "supports_partial_rollback": self.caps.supports_partial_rollback,
+            "step_ms": self.step_ms,
+            "asr_backend": self.asr_backend_name,
+            "asr_model": self.asr_model_name,
+            "n_ctx": self.n_ctx,
+            "n_ctx_seq": self.n_ctx_seq,
+            "n_seq_max": self._n_seq_max,
+            "think_seq_enabled": self._enable_think_seq,
+            "compaction_count": self.compaction_count,
+            "committed_vision_frames": self._committed_vision_frames,
+            "has_rolling_summary": bool(self.rolling_summary),
+            "calibration": self.profile.calibration.to_dict(),
+        }
+
+    def _remaining_seq0(self) -> int:
+        return max(0, int(self.n_ctx_seq) - int(self.pos0))
+
+    def _remaining_seq1(self) -> int:
+        return max(0, int(self.n_ctx_seq) - int(self.pos1))
+
+    def _safe_gen_budget(self, requested: int, seq_id: int, reserve: int = 16) -> int:
+        rem = self._remaining_seq0() if seq_id == self._seq_main else self._remaining_seq1()
+        return max(0, min(int(requested), rem - max(0, int(reserve))))
+
+    def _generate_rolling_summary_locked(self, max_tokens: int = 64) -> str:
+        """Generate a concise 1-2 sentence rolling summary from current seq_main KV before compaction."""
+        if not self.enable_rolling_summary or self.turn_audio_open or self.pos0 <= self.pos0_sys:
+            return self.rolling_summary
+        s_tag = self.profile.turn_tag_chars[2]
+        sum_instruction = (
+            "（ここまでの会話と画面の要点を、次の応答に役立つ情報だけ残して"
+            "日本語で2文以内に簡潔にまとめてください。）"
+        )
+        sum_prompt = (
+            self.profile.format_user_text_turn(sum_instruction)
+            + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+            + f"{self.profile.probe_open_bracket}{s_tag}{self.profile.probe_close_bracket}{self.profile.quote_open}"
+        )
+        sum_toks = self.driver.tokenize(sum_prompt, add_special=False, parse_special=True)
+        rem = self._remaining_seq0()
+        gen_budget = min(int(max_tokens), rem - len(sum_toks) - 8)
+        if not sum_toks or gen_budget < 8:
+            return self.rolling_summary
+
+        pos_before = self.pos0
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag)
+        parts: List[str] = []
+        try:
+            p = self.driver.decode_tokens(sum_toks, pos_before, seq_id=self._seq_main, need_last_logit=True)
+            for _ in range(gen_budget):
+                tid = self.driver.sample_next(temperature=0.2, top_k=16)
+                if self.driver.is_eog(tid):
+                    break
+                piece = self.driver.token_to_piece(tid)
+                out_text, should_stop = filt.feed(piece)
+                if out_text:
+                    parts.append(out_text)
+                if should_stop or sum(len(x) for x in parts) >= 240:
+                    break
+                if p + 1 >= self.n_ctx_seq:
+                    break
+                p = self.driver.decode_tokens([tid], p, seq_id=self._seq_main, need_last_logit=True)
+        except Exception:
+            parts = []
+        finally:
+            try:
+                self.driver.seq_rm(self._seq_main, pos_before, -1)
+            except Exception:
+                pass
+            self.pos0 = pos_before
+
+        summary = "".join(parts).strip()
+        if summary:
+            return summary[:240]
+        return self.rolling_summary
+
+    def _inject_reference_vision_frame_locked(self, frame: Tuple[bytes, int, int, float]) -> bool:
+        """Inject one committed reference frame ([直前の画面]) as a silent [I] context turn."""
+        if not self.supports_vision or self._remaining_seq0() < 320:
+            return False
+        rgb_bytes, width, height, _ts = frame
+        anchor = self.pos0
+        i_tag = self.profile.turn_tag_chars[3]
+        prefix_toks = self.driver.tokenize(f"{self.profile.user_prefix}[直前の画面]\n", add_special=False, parse_special=True)
+        close_str = (
+            f"\n{self.profile.user_suffix}"
+            f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+            f"{self.profile.probe_open_bracket}{i_tag}{self.profile.probe_close_bracket}"
+            f"{self.profile.assistant_suffix}"
+        )
+        close_toks = self.driver.tokenize(close_str, add_special=False, parse_special=True)
+        try:
+            p = anchor
+            if prefix_toks:
+                p = self.driver.decode_tokens(prefix_toks, p, seq_id=self._seq_main, need_last_logit=False)
+            p = self.driver.image_rgb(self._seq_main, p, rgb_bytes, width, height)
+            if close_toks:
+                if p + len(close_toks) >= self.n_ctx_seq:
+                    raise RuntimeError("reference vision close_toks exceeds n_ctx_seq")
+                p = self.driver.decode_tokens(close_toks, p, seq_id=self._seq_main, need_last_logit=False)
+            self.pos0 = p
+            self.pos0_turn_start = p
+            self.pos0_ai_start = p
+            self._committed_vision_frames = 1
+            return True
+        except Exception:
+            try:
+                self.driver.seq_rm(self._seq_main, anchor, -1)
+            except Exception:
+                pass
+            self.pos0 = anchor
+            self.pos0_turn_start = anchor
+            self.pos0_ai_start = anchor
+            return False
+
+    def _compact_seq0_history(
+        self,
+        keep_recent_turns: int = 6,
+        summarize: bool = True,
+        preserve_vision: bool = True,
+    ) -> None:
+        """Compact seq_id=self._seq_main by replacing old audio/vision KV with rolling summary + whole recent text turns + at most 1 reference vision frame."""
+        # Drop uncommitted rolling vision slot before summarizing so we don't duplicate it
+        self._drop_pending_vision_slot_locked()
+
+        if summarize and not self.turn_audio_open and (self.turn_history or self._committed_vision_frames > 0):
+            new_sum = self._generate_rolling_summary_locked(max_tokens=64)
+            if new_sum:
+                self.rolling_summary = new_sum
+
+        self.driver.seq_rm(self._seq_main, self.pos0_sys, -1)
+        self.pos0 = self.pos0_sys
+        self.pos0_turn_start = self.pos0_sys
+        self.pos0_ai_start = self.pos0_sys
+        self.turn_audio_open = False
+        self._current_turn_has_vision = False
+        self._committed_vision_frames = 0
+        self._kv_vision_open = False
+        self._kv_vision_anchor_pos = None
+        self._kv_vision_img_end_pos = None
+        self._kv_vision_frame_seq = -1
+        self._feeder.end_turn(self._seq_main)
+        self.compaction_count += 1
+
+        # Reserve headroom for next turn (audio + latest vision frame + response)
+        reserve_for_next = min(1024, max(256, self.n_ctx_seq // 3))
+        want_ref_vision = bool(
+            preserve_vision
+            and self.supports_vision
+            and self.max_vision_frames_in_kv >= 2
+            and self._prev_vision_frame is not None
+        )
+        vision_reserve = 320 if want_ref_vision else 0
+        max_hist_toks = max(96, self.n_ctx_seq - self.pos0_sys - reserve_for_next - vision_reserve)
+
+        prefix_toks: List[int] = []
+        if self.rolling_summary:
+            i_tag = self.profile.turn_tag_chars[3]
+            sum_turn = (
+                self.profile.format_user_text_turn(f"[これまでの会話・画面の要約]\n{self.rolling_summary}")
+                + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                + f"{self.profile.probe_open_bracket}{i_tag}{self.profile.probe_close_bracket}"
+                + f"{self.profile.assistant_suffix}"
+            )
+            stoks = self.driver.tokenize(sum_turn, add_special=False, parse_special=True)
+            if len(stoks) <= max_hist_toks // 2:
+                prefix_toks = stoks
+
+        budget_for_turns = max(0, max_hist_toks - len(prefix_toks))
+        recent = self.turn_history[-keep_recent_turns:] if keep_recent_turns > 0 else []
+        s_tag = self.profile.turn_tag_chars[2]
+
+        # Select whole turns from newest to oldest so chat templates are NEVER sliced mid-turn
+        selected_turns: List[Tuple[str, str]] = []
+        selected_turn_toks: List[List[int]] = []
+        used_toks = 0
+        for u_txt, a_txt in reversed(recent):
+            u_clean = (u_txt or "（ユーザー発話）").strip()
+            a_clean = (a_txt or "").strip()
+            if not a_clean:
+                continue
+            turn_str = (
+                self.profile.format_user_text_turn(u_clean)
+                + self.profile.format_assistant_turn(s_tag, a_clean)
+            )
+            ttoks = self.driver.tokenize(turn_str, add_special=False, parse_special=True)
+            if used_toks + len(ttoks) > budget_for_turns:
+                continue
+            selected_turns.append((u_clean, a_clean))
+            selected_turn_toks.append(ttoks)
+            used_toks += len(ttoks)
+
+        selected_turns.reverse()
+        selected_turn_toks.reverse()
+
+        all_toks: List[int] = list(prefix_toks)
+        for ttoks in selected_turn_toks:
+            all_toks.extend(ttoks)
+
+        if all_toks:
+            self.pos0 = self.driver.decode_tokens(all_toks, self.pos0, seq_id=self._seq_main, need_last_logit=False)
+            self.pos0_turn_start = self.pos0
+            self.pos0_ai_start = self.pos0
+        self.turn_history = selected_turns
+
+        if want_ref_vision and self._prev_vision_frame is not None:
+            self._inject_reference_vision_frame_locked(self._prev_vision_frame)
+
+    def _ensure_kv_headroom(self, needed: int = 512, force_vision_trim: bool = False) -> None:
+        if self.turn_audio_open:
+            # Never destroy an in-progress user audio turn mid-speech; turn_push_probe handles kv_near_full cleanly.
+            return
+        ctx_cap = self.n_ctx_seq
+        soft_limit = max(self.pos0_sys + 256, ctx_cap - max(1024, needed + 512))
+        hard_limit = max(self.pos0_sys + 128, ctx_cap - max(384, needed + 128))
+        vision_over = bool(force_vision_trim and self._committed_vision_frames >= self.max_vision_frames_in_kv)
+        if self.pos0 >= hard_limit:
+            self._compact_seq0_history(keep_recent_turns=4, summarize=True, preserve_vision=True)
+        elif self.pos0 >= soft_limit or vision_over:
+            self._compact_seq0_history(keep_recent_turns=6, summarize=True, preserve_vision=True)
+
+    def _drop_pending_vision_slot_locked(self) -> None:
+        """Roll back an uncommitted idle vision slot at the tail of seq_main."""
+        if self._kv_vision_open and self._kv_vision_anchor_pos is not None:
+            if self.pos0 > self._kv_vision_anchor_pos:
+                self.driver.seq_rm(self._seq_main, self._kv_vision_anchor_pos, -1)
+                self.pos0 = self._kv_vision_anchor_pos
+            self._kv_vision_open = False
+            self._kv_vision_anchor_pos = None
+            self._kv_vision_img_end_pos = None
+            self._kv_vision_frame_seq = -1
+            self.pos0_turn_start = self.pos0
+
+    def _inject_latest_vision_slot_locked(self) -> Tuple[bool, int, str]:
+        """Replace/prefill the uncommitted vision slot with the latest RGB24 frame."""
+        if not self.supports_vision:
+            return False, 0, "vision_unsupported"
+        if self._latest_frame is None:
+            return False, 0, "no_frame"
+        if self.turn_audio_open or self._is_speaking:
+            return False, 0, "busy"
+        if self._kv_vision_open and self._kv_vision_frame_seq == self._latest_frame_seq:
+            return True, 0, "up_to_date"
+
+        self._drop_pending_vision_slot_locked()
+        self._ensure_kv_headroom(needed=640, force_vision_trim=True)
+        if self._remaining_seq0() < 360:
+            self._compact_seq0_history(keep_recent_turns=2, summarize=False, preserve_vision=False)
+
+        anchor = self.pos0
+        rgb_bytes, width, height, _ts = self._latest_frame
+        prefix_str = f"{self.profile.user_prefix}[現在の画面]\n"
+        prefix_toks = self.driver.tokenize(prefix_str, add_special=False, parse_special=True)
+        nl_toks = self.driver.tokenize("\n", add_special=False, parse_special=False)
+        try:
+            p = anchor
+            if prefix_toks:
+                p = self.driver.decode_tokens(prefix_toks, p, seq_id=self._seq_main, need_last_logit=False)
+            p = self.driver.image_rgb(self._seq_main, p, rgb_bytes, width, height)
+            if nl_toks:
+                p = self.driver.decode_tokens(nl_toks, p, seq_id=self._seq_main, need_last_logit=False)
+            self.pos0 = p
+            self.pos0_turn_start = p
+            self._kv_vision_open = True
+            self._kv_vision_anchor_pos = anchor
+            self._kv_vision_img_end_pos = p
+            self._kv_vision_frame_seq = self._latest_frame_seq
+            return True, int(p - anchor), "injected"
+        except Exception as exc:
+            # duplex_kv_image_rgb(-7) can leave partial writes; always roll back to anchor.
+            try:
+                self.driver.seq_rm(self._seq_main, anchor, -1)
+            except Exception:
+                pass
+            self.pos0 = anchor
+            self.pos0_turn_start = anchor
+            self._kv_vision_open = False
+            self._kv_vision_anchor_pos = None
+            self._kv_vision_img_end_pos = None
+            self._kv_vision_frame_seq = -1
+            return False, 0, f"error:{exc}"
+
+    def vision_update_frame(
+        self,
+        rgb_bytes: bytes,
+        width: int,
+        height: int,
+        scene_change_score: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Store latest RGB24 frame and opportunistically prefill/replace the idle vision KV slot."""
+        t0 = time.perf_counter()
+        if not self.supports_vision:
+            return {"ok": False, "supported": False, "status": "vision_unsupported"}
+        w = int(width)
+        h = int(height)
+        if w <= 0 or h <= 0 or len(rgb_bytes) != w * h * 3:
+            return {"ok": False, "supported": True, "status": "invalid_rgb_buffer"}
+
+        with self._lock:
+            self._latest_frame = (rgb_bytes, w, h, time.time())
+            self._latest_frame_seq += 1
+            seq_num = self._latest_frame_seq
+            if self.turn_audio_open or self._is_speaking:
+                return {
+                    "ok": True,
+                    "supported": True,
+                    "status": "buffered",
+                    "frame_seq": seq_num,
+                    "kv_tokens": 0,
+                    "pos0": self.pos0,
+                    "scene_change_score": round(float(scene_change_score), 4),
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            ok, n_toks, status = self._inject_latest_vision_slot_locked()
+            return {
+                "ok": ok,
+                "supported": True,
+                "status": status,
+                "frame_seq": seq_num,
+                "kv_tokens": n_toks,
+                "pos0": self.pos0,
+                "scene_change_score": round(float(scene_change_score), 4),
+                "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def vision_proactive_stream(
+        self,
+        max_tokens: int = 80,
+        temperature: Optional[float] = None,
+        min_speak_prob: float = 0.45,
+    ) -> Iterator[Dict[str, Any]]:
+        """Evaluate whether the latest screen frame warrants a short proactive comment, and stream it if so."""
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            if not self.supports_vision or self._latest_frame is None or self.turn_audio_open or self._is_speaking:
+                yield {"event": "skipped", "reason": "busy_or_unavailable"}
+                return
+            ok, _, status = self._inject_latest_vision_slot_locked()
+            if not ok or not self._kv_vision_open:
+                yield {"event": "skipped", "reason": status}
+                return
+
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
+            self._speak_abort_event.clear()
+
+            pos_after_img = self.pos0
+            proactive_note = (
+                "（画面に変化がありました。一緒に画面を見ながら進めている相棒として、"
+                "今の画面で気づいたこと・危険の警告・役立つアドバイスやリアクションがあれば [S] を選んで"
+                "話し言葉で1〜2文だけ短く声をかけてください。特に言うべきことがない変化なら [I] を選んでください。）"
+            )
+            probe_str = (
+                f"{proactive_note}{self.profile.user_suffix}"
+                f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                f"{self.profile.probe_open_bracket}"
+            )
+            probe_toks = self.driver.tokenize(probe_str, add_special=False, parse_special=True)
+            tail_toks = [self.turn_tags["S"]] + self.close_bracket_quote_tokens
+            if self._remaining_seq0() < len(probe_toks) + len(tail_toks) + len(self.turn_end_tokens) + 16:
+                yield {"event": "skipped", "reason": "kv_full"}
+                return
+            pos_after_probe = self.driver.decode_tokens(
+                probe_toks, pos_after_img, seq_id=self._seq_main, need_last_logit=True
+            )
+            si_ids = [self.turn_tags["S"], self.turn_tags["I"]]
+            logits_map = self.driver.get_logits_subset(si_ids)
+            ls = logits_map[self.turn_tags["S"]]
+            li = logits_map[self.turn_tags["I"]]
+            mv = max(ls, li)
+            es = math.exp(ls - mv)
+            ei = math.exp(li - mv)
+            p_s = es / (es + ei)
+
+            if p_s < float(min_speak_prob):
+                self.driver.seq_rm(self._seq_main, pos_after_img, -1)
+                self.pos0 = pos_after_img
+                yield {
+                    "event": "skipped",
+                    "reason": "low_salience",
+                    "p_s": round(p_s, 4),
+                    "probe_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                return
+
+            self._is_speaking = True
+            self._lock.set_background_paused(True)
+            self._ai_turn_kind = "proactive"
+            self._ai_turn_had_audio = False
+            self._prev_vision_frame = self._latest_frame
+            self._committed_vision_frames += 1
+            self._kv_vision_open = False
+            self._kv_vision_anchor_pos = None
+            self._kv_vision_img_end_pos = None
+            self.pos0_ai_start = pos_after_img
+            self.pos0 = self.driver.decode_tokens(
+                tail_toks, pos_after_probe, seq_id=self._seq_main, need_last_logit=True
+            )
+            eff_max_tokens = self._safe_gen_budget(max_tokens, self._seq_main, reserve=len(self.turn_end_tokens) + 8)
+            next_tid = self.driver.sample_next(temperature=temp, top_k=top_k) if eff_max_tokens > 0 else -1
+
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+        aborted = False
+
+        try:
+            for _ in range(eff_max_tokens):
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                    aborted = True
+                    break
+                tid = next_tid
+                if tid < 0 or self.driver.is_eog(tid):
+                    break
+                piece = self.driver.token_to_piece(tid)
+
+                with self._lock:
+                    if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                        aborted = True
+                        break
+                    if self._remaining_seq0() <= len(self.turn_end_tokens) + 4:
+                        break
+                    self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
+                    next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+                out_text, should_stop = filt.feed(piece)
+                if out_text:
+                    if first_tok_ms is None:
+                        first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    emitted_parts.append(out_text)
+                    yield {"event": "token", "text": out_text, "ttft_ms": first_tok_ms}
+                if should_stop:
+                    break
+        finally:
+            full_emitted = "".join(emitted_parts).strip()
+            with self._lock:
+                self._is_speaking = False
+                self._lock.set_background_paused(False)
+                if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
+                    if self._remaining_seq0() >= len(self.turn_end_tokens):
+                        self.pos0 = self.driver.decode_tokens(
+                            self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                        )
+                    self.pos0_turn_start = self.pos0
+                    self._last_turn_interrupted_spoken = None
+                    if full_emitted:
+                        self.turn_history.append(("[画面の変化]", full_emitted))
+                        if len(self.turn_history) > 16:
+                            self.turn_history = self.turn_history[-16:]
+                    self._ensure_kv_headroom(needed=512, force_vision_trim=True)
+                pos0_snap = self.pos0
+
+        yield {
+            "event": "done",
+            "text": full_emitted,
+            "p_s": round(p_s, 4),
+            "ttft_ms": first_tok_ms or 0.0,
+            "pos0": pos0_snap,
+            "aborted": aborted,
+        }
+
+    # ------------------------------------------------------------------
+    # Public RPC / In-Process Operations
+    # ------------------------------------------------------------------
+    def reset_session(
+        self,
+        persona_prompt: Optional[str] = None,
+        step_ms: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        self._speak_abort_event.set()
+        self._steer_abort_event.set()
+        self._think_abort_event.set()
+        self._think_gen_id += 1
+        with self._lock:
+            self._speak_abort_event.clear()
+            self._steer_abort_event.clear()
+            self._think_abort_event.clear()
+            if persona_prompt:
+                self.persona_prompt = persona_prompt
+            if tools is not None:
+                self.tools_schema = list(tools)
+            self.step_ms = self.profile.effective_step_ms(
+                self.support_stream or self.is_text_only, requested_step_ms=step_ms
+            )
+            self._feeder.end_turn(self._seq_main)
+            self._feeder.end_turn(self._seq_ovl)
+            self.overlap_active = False
+            self.turn_audio_open = False
+            self._is_speaking = False
+            self._lock.set_background_paused(False)
+            self._latest_frame = None
+            self._prev_vision_frame = None
+            self._committed_vision_frames = 0
+            self._current_turn_has_vision = False
+            self._kv_vision_open = False
+            self._kv_vision_anchor_pos = None
+            self._kv_vision_img_end_pos = None
+            self._kv_vision_frame_seq = -1
+            self.turn_history.clear()
+            self.rolling_summary = ""
+            self.compaction_count = 0
+            self._prosody.reset_session()
+
+            if self._owns_driver and self._n_seq_max <= 2 and self._seq_main == 0 and self._seq_ovl == 1:
+                self.driver.memory_clear()
+            else:
+                self.driver.seq_rm(self._seq_main, 0, -1)
+                self.driver.seq_rm(self._seq_ovl, 0, -1)
+                if self._enable_think_seq:
+                    self.driver.seq_rm(self._seq_think, 0, -1)
+            self.pos2_sys = 0
+            self.pos2 = 0
+            self._think_sys_text = ""
+
+            sys0_text = self.system_template.format(persona_prompt=self.persona_prompt) + _format_tools_prompt_section(
+                self.tools_schema
+            )
+            sys0 = self.profile.format_system_turn(sys0_text)
+            tok0 = self.driver.tokenize(
+                sys0, add_special=self.profile.add_bos_on_system, parse_special=True
+            )
+            self.pos0_sys = self.driver.decode_tokens(tok0, 0, seq_id=self._seq_main, need_last_logit=False)
+            self.pos0_turn_start = self.pos0_sys
+            self.pos0_ai_start = self.pos0_sys
+            self.pos0 = self.pos0_sys
+            self._last_turn_interrupted_spoken = None
+
+            sys1 = self.profile.format_system_turn(OVERLAP_SYSTEM_PROMPT)
+            tok1 = self.driver.tokenize(
+                sys1, add_special=self.profile.add_bos_on_system, parse_special=True
+            )
+            self.pos1_sys = self.driver.decode_tokens(tok1, 0, seq_id=self._seq_ovl, need_last_logit=False)
+            self.pos1 = self.pos1_sys
+
+            return {
+                "ok": True,
+                "pos0_sys": self.pos0_sys,
+                "pos1_sys": self.pos1_sys,
+                "step_ms": self.step_ms,
+                "sample_rate": self.sample_rate,
+                "profile": self.profile.name,
+                "input_mode": self.input_mode,
+                "supports_audio_stream": self.support_stream,
+                "supports_vision": self.supports_vision,
+                "calibration": self.profile.calibration.to_dict(),
+            }
+
+    def _first_token_penalty(self, text: str, penalty: float = 6.0) -> Dict[int, float]:
+        stripped_tag = _BC_LEADING_TONE_RE.sub("", text or "")
+        cleaned = stripped_tag.strip(" ！!。、,…ー〜")
+        if not cleaned:
+            return {}
+        out: Dict[int, float] = {}
+        for variant in (cleaned, cleaned[:2], cleaned[0]):
+            if not variant:
+                continue
+            toks = self.driver.tokenize(variant, add_special=False, parse_special=False)
+            if toks:
+                out[toks[0]] = max(out.get(toks[0], 0.0), float(penalty))
+        return out
+
+    @staticmethod
+    def _clean_and_parse_bc_output(
+        raw_bc: str,
+        quote_open: str,
+        quote_close: str,
+        allow_empathy: bool,
+    ) -> Tuple[str, str]:
+        """
+        Parse optional `[C]/[G]/[E]/[N]` style tag and validate 2-tier backchannel text.
+        Returns `(clean_spoken_text, style_name)`.
+        """
+        s = (raw_bc or "").strip()
+        for sep in (quote_close, "\n", "<", "。"):
+            if sep and sep in s:
+                s = s.split(sep, 1)[0]
+        s = s.strip().lstrip(quote_open).strip()
+        style_name = "natural"
+        m = _BC_LEADING_TONE_RE.match(s)
+        if m:
+            style_name = _BC_TONE_TO_STYLE.get(m.group(1).upper(), "natural")
+            s = s[m.end() :].strip()
+        # Strip any stray trailing tag start "["
+        if "[" in s:
+            s = s.split("[", 1)[0].strip()
+        if not allow_empathy:
+            for p_sep in ("！", "!", "、", ","):
+                if p_sep in s:
+                    s = s.split(p_sep, 1)[0]
+            s = s.strip(f" {quote_open}{quote_close}、,！!…")
+        else:
+            s = s.strip(f" {quote_open}{quote_close}、,")
+        if not s or "?" in s or "？" in s or _BC_DISALLOWED_MAIN_RE.search(s):
+            return "", "natural"
+        core = re.sub(r"[\s、，・！!…ー〜.,]+", "", s)
+        max_core = 14 if allow_empathy else 6
+        if not (2 <= len(core) <= max_core):
+            return "", "natural"
+        return s, style_name
+
+    def _sample_backchannel_locked(
+        self,
+        start_after_probe_pos: int,
+        bc_tier: str = "auto",
+        silence_ms: int = 0,
+        avoid_words: Optional[List[str]] = None,
+    ) -> Tuple[str, str]:
+        """
+        Sample a 2-tier context-aware backchannel starting right after `probe_tokens` (`[`).
+        Caller is responsible for `seq_rm` rollback to `pos_before_probe`.
+        """
+        allow_empathy = (bc_tier == "empathy") or (bc_tier == "auto" and int(silence_ms) >= 160)
+        max_steps = 10 if allow_empathy else 5
+        if (start_after_probe_pos + 1 + len(self.close_bracket_quote_tokens) + max_steps + 2) >= self.n_ctx_seq:
+            return "", "natural"
+
+        p_b = self.driver.decode_tokens(
+            [self.turn_tags["B"]] + self.close_bracket_quote_tokens,
+            start_after_probe_pos,
+            seq_id=self._seq_main,
+            need_last_logit=True,
+        )
+        first_spoken_pen: Dict[int, float] = dict(self._bc_timbre_ban_tids)
+        if not allow_empathy:
+            first_spoken_pen.update(self._bc_short_suppress_tids)
+        for idx, w in enumerate(reversed([x for x in (avoid_words or []) if x and x.strip()][-4:])):
+            weight = 8.5 if idx == 0 else 6.0
+            for tid, pen_v in self._first_token_penalty(w, penalty=weight).items():
+                first_spoken_pen[tid] = max(first_spoken_pen.get(tid, 0.0), pen_v)
+
+        mid_pen: Optional[Dict[int, float]] = None if allow_empathy else self._bc_short_suppress_tids
+        pieces: List[str] = []
+        saw_spoken_token = False
+        in_leading_tag = False
+
+        for step_i in range(max_steps):
+            use_first_pen = not saw_spoken_token
+            pen = first_spoken_pen if use_first_pen else mid_pen
+            temp = 0.38 if allow_empathy else 0.28
+            top_k = 16 if allow_empathy else 10
+            tid = (
+                self.driver.sample_next_penalized(temperature=temp, top_k=top_k, penalize_tokens=pen)
+                if pen
+                else self.driver.sample_next(temperature=temp, top_k=top_k)
+            )
+            if self.driver.is_eog(tid):
+                break
+            piece = self.driver.token_to_piece(tid)
+            joined_now = "".join(pieces) + piece
+
+            # Allow optional leading `[C]`/`[G]`/`[E]`/`[N]` style tag without prematurely terminating on `[`
+            if step_i == 0 and piece.lstrip().startswith("["):
+                in_leading_tag = True
+            if in_leading_tag:
+                pieces.append(piece)
+                if "]" in piece:
+                    in_leading_tag = False
+                elif step_i >= 2:
+                    break
+                p_b = self.driver.decode_tokens([tid], p_b, seq_id=self._seq_main, need_last_logit=True)
+                continue
+
+            stop_seps = (
+                (self.profile.quote_close, "\n", "。", "<", "[")
+                if allow_empathy
+                else (self.profile.quote_close, "\n", "。", "<", "[", "！", "!", "、", ",")
+            )
+            hit_sep = False
+            cut_piece = piece
+            for sep in stop_seps:
+                if sep and sep in cut_piece:
+                    cut_piece = cut_piece.split(sep, 1)[0]
+                    hit_sep = True
+            if hit_sep:
+                if cut_piece:
+                    pieces.append(cut_piece)
+                # If a short continuer hit a comma right after a 1-char interjection (e.g. "あ、"),
+                # discard the 1-char fragment and keep sampling the actual backchannel word.
+                cur_core = re.sub(r"[\s、，・！!…ー〜.,\[\]CGENcgen]+", "", "".join(pieces))
+                if not allow_empathy and len(cur_core) < 2 and any(c in piece for c in ("、", ",")) and step_i < max_steps - 2:
+                    pieces.clear()
+                    p_b = self.driver.decode_tokens([tid], p_b, seq_id=self._seq_main, need_last_logit=True)
+                    continue
+                break
+            pieces.append(piece)
+            if piece.strip():
+                saw_spoken_token = True
+            if allow_empathy and any(s in piece for s in ("！", "!")) and len(joined_now.strip()) >= 4:
+                break
+            p_b = self.driver.decode_tokens([tid], p_b, seq_id=self._seq_main, need_last_logit=True)
+
+        return self._clean_and_parse_bc_output(
+            "".join(pieces),
+            quote_open=self.profile.quote_open,
+            quote_close=self.profile.quote_close,
+            allow_empathy=allow_empathy,
+        )
+
+    def turn_push_probe(
+        self,
+        pcm_f32_bytes: bytes = b"",
+        generate_bc: bool = False,
+        text: Optional[str] = None,
+        silence_ms: int = 0,
+        bc_min_prob: float = 0.08,
+        avoid_last_bc: str = "",
+        avoid_words: Optional[List[str]] = None,
+        emitted_bcs: Optional[List[str]] = None,
+        bc_tier: str = "auto",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            t0 = time.perf_counter()
+            if not self.turn_audio_open:
+                self._prosody.reset_turn()
+                self._ensure_kv_headroom(needed=512, force_vision_trim=True)
+                self._speak_gen_id += 1
+                if self.supports_vision and self._latest_frame is not None:
+                    self._inject_latest_vision_slot_locked()
+                self._current_turn_has_vision = False
+                if self._kv_vision_open:
+                    # Close the idle vision snapshot as a silent background context turn ([I])
+                    # before opening the user's audio turn. This keeps the latest image visible
+                    # in KV with O(1) rolling rollback while ensuring the audio turn is a pure
+                    # user-speech turn (preventing image-induced P(S)=1.0 bias during silence
+                    # or mid-sentence speech).
+                    i_tag = self.profile.turn_tag_chars[3]
+                    vision_close_str = (
+                        f"{self.profile.user_suffix}"
+                        f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                        f"{self.profile.probe_open_bracket}{i_tag}{self.profile.probe_close_bracket}"
+                        f"{self.profile.assistant_suffix}"
+                    )
+                    close_toks = self.driver.tokenize(vision_close_str, add_special=False, parse_special=True)
+                    if close_toks and self._remaining_seq0() > len(close_toks) + 32:
+                        self.pos0 = self.driver.decode_tokens(
+                            close_toks, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                        )
+                        self._current_turn_has_vision = True
+                self.pos0_turn_start = self.pos0
+                open_prefix = (
+                    self.profile.user_text_open()
+                    if self.is_text_only
+                    else self.profile.user_audio_open(self.support_stream)
+                )
+                self.pos0 = self._feeder.begin_turn(
+                    seq_id=self._seq_main,
+                    start_pos=self.pos0,
+                    step_ms=self.step_ms,
+                    open_prefix=open_prefix,
+                )
+                self.turn_audio_open = True
+
+            prosody_snap: ProsodySnapshot = (
+                self._prosody.update(pcm_f32_bytes) if pcm_f32_bytes else self._prosody.last_snapshot
+            )
+
+            # Guard against overflowing seq_main during an unusually long user utterance.
+            # Instead of destroying the in-progress turn, signal kv_near_full so the runtime
+            # commits the speech cleanly and compacts afterward at the idle boundary.
+            probe_need = len(self.probe_tokens) + (24 if self.is_text_only else 0) + 64
+            if self._remaining_seq0() < probe_need + 64:
+                return {
+                    "probed": True,
+                    "kv_near_full": True,
+                    "n_rows": 0,
+                    "pos0": self.pos0,
+                    "p_w": 0.0,
+                    "p_b": 0.0,
+                    "p_s": 1.0,
+                    "p_i": 0.0,
+                    "delta_bw": 0.0,
+                    "delta_sw": 10.0,
+                    "bc_text": "",
+                    "bc_style": "natural",
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
+            self.pos0, n_rows, extra_meta = self._feeder.push_and_sync(
+                seq_id=self._seq_main,
+                current_pos=self.pos0,
+                pcm_f32_bytes=pcm_f32_bytes,
+                text=text,
+            )
+
+            if self.is_text_only and text is None and self.enable_prosody:
+                prosody_snap.fuse_emotion("", "")
+
+            if n_rows <= 0:
+                res_empty: Dict[str, Any] = {
+                    "probed": False,
+                    "n_rows": int(n_rows),
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                res_empty.update(extra_meta)
+                return res_empty
+
+            ephemeral_note = ""
+            if self.is_text_only:
+                ephemeral_note = prosody_snap.to_ephemeral_note(
+                    silence_ms=int(silence_ms),
+                    emitted_bcs=emitted_bcs,
+                )
+            note_toks = (
+                self.driver.tokenize(ephemeral_note, add_special=False, parse_special=False)
+                if ephemeral_note
+                else []
+            )
+
+            if self._remaining_seq0() < len(self.probe_tokens) + len(note_toks) + 20:
+                out_full: Dict[str, Any] = {
+                    "probed": True,
+                    "kv_near_full": True,
+                    "n_rows": int(n_rows),
+                    "pos0": self.pos0,
+                    "p_w": 0.0,
+                    "p_b": 0.0,
+                    "p_s": 1.0,
+                    "p_i": 0.0,
+                    "delta_bw": 0.0,
+                    "delta_sw": 10.0,
+                    "bc_text": "",
+                    "bc_style": "natural",
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                out_full.update(extra_meta)
+                return out_full
+
+            pos_before_probe = self.pos0
+            probe_pos = pos_before_probe
+            # In text_only mode, convey real-time prosody (pitch drop / vowel stretch / tone),
+            # micro-pause duration (>=160ms), and emitted backchannels ephemerally (rolled back
+            # immediately after probing so LCP text KV cache remains 100% intact).
+            if note_toks:
+                probe_pos = self.driver.decode_tokens(
+                    note_toks, probe_pos, seq_id=self._seq_main, need_last_logit=False
+                )
+            pos_after_probe = self.driver.decode_tokens(
+                self.probe_tokens, probe_pos, seq_id=self._seq_main, need_last_logit=True
+            )
+            logits_map = self.driver.get_logits_subset(list(self.turn_tags.values()))
+            raw = {k: logits_map[tid] for k, tid in self.turn_tags.items()}
+            mv = max(raw.values())
+            exps = {k: math.exp(v - mv) for k, v in raw.items()}
+            z = sum(exps.values())
+            probs = {k: exps[k] / z for k in raw}
+            delta_bw = raw["B"] - raw["W"]
+            delta_sw = raw["S"] - raw["W"]
+
+            bc_text = ""
+            bc_style = "natural"
+            if (
+                generate_bc
+                and probs["S"] < 0.45
+                and probs["B"] >= float(bc_min_prob)
+            ):
+                merged_avoid = list(avoid_words or [])
+                if avoid_last_bc and avoid_last_bc not in merged_avoid:
+                    merged_avoid.append(avoid_last_bc)
+                bc_text, bc_style = self._sample_backchannel_locked(
+                    start_after_probe_pos=pos_after_probe,
+                    bc_tier=bc_tier,
+                    silence_ms=int(silence_ms),
+                    avoid_words=merged_avoid,
+                )
+
+            # Roll back probe suffix (+ ephemeral note + any BC tokens) so KV remains contiguous
+            self.driver.seq_rm(self._seq_main, pos_before_probe, -1)
+            self.pos0 = pos_before_probe
+
+            out: Dict[str, Any] = {
+                "probed": True,
+                "n_rows": int(n_rows),
+                "pos0": self.pos0,
+                "p_w": round(probs["W"], 4),
+                "p_b": round(probs["B"], 4),
+                "p_s": round(probs["S"], 4),
+                "p_i": round(probs["I"], 4),
+                "delta_bw": round(delta_bw, 3),
+                "delta_sw": round(delta_sw, 3),
+                "bc_text": bc_text,
+                "bc_style": bc_style,
+                "prosody": {
+                    "clause_cadence_drop": prosody_snap.clause_cadence_drop,
+                    "vowel_stretch": prosody_snap.vowel_stretch,
+                    "rising_intonation": prosody_snap.rising_intonation,
+                    "tail_slope_st": prosody_snap.tail_slope_st,
+                    "energy_taper": prosody_snap.energy_taper,
+                    "tone_hint": prosody_snap.tone_hint,
+                    "tension_score": prosody_snap.tension_score,
+                    "tension_level": prosody_snap.tension_level,
+                    "tension_ja": prosody_snap.tension_ja,
+                    "emotion_code": prosody_snap.emotion_code,
+                    "emotion_ja": prosody_snap.emotion_ja,
+                },
+                "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            out.update(extra_meta)
+            return out
+
+    def turn_generate_backchannel(
+        self,
+        avoid_words: Optional[List[str]] = None,
+        bc_tier: str = "empathy",
+        silence_ms: int = 240,
+        emitted_bcs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Generate a context- & tone-appropriate backchannel directly from seq_id=self._seq_main KV, then rollback."""
+        with self._lock:
+            t0 = time.perf_counter()
+            if not self.turn_audio_open:
+                return {"ok": False, "bc_text": "", "bc_style": "natural", "gen_ms": 0.0}
+
+            pos_before = self.pos0
+            ephemeral_note = (
+                self._prosody.last_snapshot.to_ephemeral_note(
+                    silence_ms=int(silence_ms),
+                    emitted_bcs=emitted_bcs,
+                )
+                if self.is_text_only
+                else ""
+            )
+            note_toks = (
+                self.driver.tokenize(ephemeral_note, add_special=False, parse_special=False)
+                if ephemeral_note
+                else []
+            )
+            need_bc_toks = len(note_toks) + len(self.probe_tokens) + 1 + len(self.close_bracket_quote_tokens) + 12
+            if self._remaining_seq0() < need_bc_toks:
+                return {
+                    "ok": False,
+                    "bc_text": "",
+                    "bc_style": "natural",
+                    "gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
+            p_cur = pos_before
+            if note_toks:
+                p_cur = self.driver.decode_tokens(note_toks, p_cur, seq_id=self._seq_main, need_last_logit=False)
+            p_after_probe = self.driver.decode_tokens(
+                self.probe_tokens, p_cur, seq_id=self._seq_main, need_last_logit=False
+            )
+            bc_text, bc_style = self._sample_backchannel_locked(
+                start_after_probe_pos=p_after_probe,
+                bc_tier=bc_tier,
+                silence_ms=int(silence_ms),
+                avoid_words=avoid_words,
+            )
+
+            self.driver.seq_rm(self._seq_main, pos_before, -1)
+            self.pos0 = pos_before
+
+            return {
+                "ok": bool(bc_text),
+                "bc_text": bc_text,
+                "bc_style": bc_style,
+                "gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def _build_turn_close_note_tokens(
+        self,
+        recent_bc: Optional[List[str]],
+        steer_memo: str = "",
+    ) -> List[int]:
+        """
+        Build optional end-of-user-turn note conveying backchannels already uttered while listening
+        (+ detected speaker tone in text_only mode + Split-Brain `[memo: ...]` steering cue)
+        so `[S]` connects naturally without repeating openers and reflects background thinking.
+        """
+        clean_bc = [_BC_LEADING_TONE_RE.sub("", w).strip() for w in (recent_bc or []) if w and w.strip()]
+        clean_bc = [w for w in clean_bc if w]
+        parts: List[str] = []
+        if self.is_text_only:
+            snap = self._prosody.last_snapshot
+            emo_tag = snap.to_emotion_commit_tag()
+            if emo_tag:
+                # Strip outer fullwidth parens because `parts` will be wrapped cleanly below
+                parts.append(emo_tag.strip("（）"))
+            elif snap.tone_hint:
+                parts.append(f"話し手の声:{snap.tone_hint}")
+        if clean_bc:
+            parts.append(f"聴取中の自分の相槌:{'→'.join(clean_bc[-3:])}")
+        memo_clean = (steer_memo or "").strip()
+        if memo_clean and not memo_clean.upper().startswith("NONE"):
+            if not memo_clean.startswith("[memo:"):
+                memo_clean = f"[memo: {memo_clean}]"
+        else:
+            memo_clean = ""
+        interrupt_memo = ""
+        if self._last_turn_interrupted_spoken is not None:
+            if self._last_turn_interrupted_spoken:
+                tail_snip = self._last_turn_interrupted_spoken[-48:]
+                interrupt_memo = (
+                    f"[memo: 直前の自分の発話は「{tail_snip}」までで中断済。それ以降は未発話。"
+                    "既出内容を聞かれたら実際に言った内容だけ正確に答え、言っていない候補は絶対に混ぜず、"
+                    "必要なら「残りの候補もご紹介しましょうか？」と自然に繋げる]"
+                )
+            else:
+                interrupt_memo = (
+                    "[memo: 直前の自分の発話は話し始める前に中断されたため、まだ何も紹介していない。"
+                    "既出内容を聞かれたらまだ言っていないと正直に答え、これから紹介するか尋ねる]"
+                )
+        if not parts and not memo_clean and not interrupt_memo:
+            return []
+        segments: List[str] = []
+        if parts:
+            segments.append(f"（{' / '.join(parts)}）")
+        if interrupt_memo:
+            segments.append(f"\n{interrupt_memo}")
+        if memo_clean:
+            segments.append(f"\n{memo_clean}")
+        return self.driver.tokenize("".join(segments), add_special=False, parse_special=False)
+
+    def turn_think_bridge(
+        self,
+        max_tokens: int = 28,
+        temperature: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Generate a short, context-matched 1-phrase dynamic bridge filler on seq_id=0 (Thinking=OFF)
+        while seq_id=2 (Thinking=ON) finishes deep reasoning.
+        Rolls back seq_id=0 to `pos0` after sampling so Stage 2 `turn_speak_stream(prefill_text=...)`
+        can inject the finished Thinker `[memo: ...]` cleanly without any prompt-hint pollution.
+        """
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            if not self.turn_audio_open:
+                return {"ok": False, "text": "", "style": "natural", "ms": 0.0}
+
+            pos_before = self.pos0
+            bridge_note = (
+                "（裏で詳しい内容を整理中です。相手の話題を軽く受けて"
+                "「そうですね、少し考えてみますね。」のような自然な繋ぎの一言だけ1文・18文字以内で短く話し、"
+                "本編の具体的な答えはまだ言わないこと。）"
+            )
+            suffix_str = self.profile.forced_tag_suffix(
+                tag_char=s_tag_char,
+                supports_audio_stream=self.support_stream,
+                extra_user_note=bridge_note,
+            )
+            suffix_toks = self.driver.tokenize(suffix_str, add_special=False, parse_special=True)
+            eff_max = min(int(max_tokens), 24, max(0, self._remaining_seq0() - len(suffix_toks) - 16))
+            if not suffix_toks or eff_max < 6:
+                return {"ok": False, "text": "", "style": "natural", "ms": 0.0}
+
+            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+            parts: List[str] = []
+            try:
+                p = self.driver.decode_tokens(suffix_toks, pos_before, seq_id=self._seq_main, need_last_logit=True)
+                for _ in range(eff_max):
+                    tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+                    if tid < 0 or self.driver.is_eog(tid):
+                        break
+                    piece = utf8_dec.decode(self.driver.token_to_bytes(tid), final=False)
+                    out_text, should_stop = filt.feed(piece)
+                    if out_text:
+                        parts.append(out_text)
+                        joined = "".join(parts)
+                        # Stop cleanly after 1 natural sentence so Irodori-TTS avoids short-fragment noise
+                        if len(joined) >= 8 and any(sep in out_text for sep in ("。", "！", "!", "？", "?")):
+                            break
+                        if len(joined) >= 22:
+                            break
+                    if should_stop or p + 2 >= self.n_ctx_seq:
+                        break
+                    p = self.driver.decode_tokens([tid], p, seq_id=self._seq_main, need_last_logit=True)
+            finally:
+                try:
+                    self.driver.seq_rm(self._seq_main, pos_before, -1)
+                except Exception:
+                    pass
+                self.pos0 = pos_before
+
+            raw_bridge = "".join(parts).strip()
+            style_name = "natural"
+            m = _BC_LEADING_TONE_RE.match(raw_bridge)
+            if m:
+                style_name = _BC_TONE_TO_STYLE.get(m.group(1).upper(), "natural")
+                spoken_bridge = raw_bridge[m.end() :].strip()
+            else:
+                spoken_bridge = raw_bridge
+            # Trim cleanly at the first sentence end
+            for end_ch in ("。", "！", "!"):
+                idx = spoken_bridge.find(end_ch)
+                if idx != -1 and idx >= 5:
+                    spoken_bridge = spoken_bridge[: idx + 1]
+                    break
+            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return {
+                "ok": bool(spoken_bridge and len(spoken_bridge) >= 4),
+                "raw_text": raw_bridge,
+                "text": spoken_bridge,
+                "style": style_name,
+                "ms": dt_ms,
+            }
+
+    def turn_prefetch_first_clause(
+        self,
+        recent_bc: Optional[List[str]] = None,
+        temperature: Optional[float] = None,
+        steer_memo: str = "",
+    ) -> Dict[str, Any]:
+        """Speculatively generate only the 1st clause from seq_id=self._seq_main KV, then immediately rollback."""
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        with self._lock:
+            t0 = time.perf_counter()
+            if not self.turn_audio_open:
+                return {"ok": False, "first_clause": "", "gen_ms": 0.0}
+
+            pos_before = self.pos0
+            note_toks = self._build_turn_close_note_tokens(recent_bc, steer_memo=steer_memo)
+            need_pf_toks = len(note_toks) + len(self.probe_tokens) + 1 + len(self.close_bracket_quote_tokens) + 32
+            if self._remaining_seq0() < need_pf_toks:
+                return {"ok": False, "first_clause": "", "gen_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+            clean_bc = [w.strip() for w in (recent_bc or []) if w.strip()]
+            first_pen: Optional[Dict[int, float]] = None
+            if clean_bc:
+                first_pen = {}
+                for b_item in clean_bc[-2:]:
+                    first_pen.update(self._first_token_penalty(b_item, penalty=4.5))
+
+            p = pos_before
+            if note_toks:
+                p = self.driver.decode_tokens(note_toks, p, seq_id=self._seq_main, need_last_logit=False)
+            p = self.driver.decode_tokens(self.probe_tokens, p, seq_id=self._seq_main, need_last_logit=False)
+            p = self.driver.decode_tokens(
+                [self.turn_tags["S"]] + self.close_bracket_quote_tokens,
+                p,
+                seq_id=self._seq_main,
+                need_last_logit=True,
+            )
+
+            utf8_dec_pf = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            pieces: List[str] = []
+            closed_quote = False
+            saw_spoken = False
+            in_lead_tag = False
+            for step_i in range(28):
+                tid = (
+                    self.driver.sample_next_penalized(temperature=temp, top_k=top_k, penalize_tokens=first_pen)
+                    if (not saw_spoken and first_pen)
+                    else self.driver.sample_next(temperature=temp, top_k=top_k)
+                )
+                if self.driver.is_eog(tid):
+                    closed_quote = True
+                    break
+                piece = utf8_dec_pf.decode(self.driver.token_to_bytes(tid), final=False)
+                if "<tool_call" in piece or ("<" in piece and "<tool" in ("".join(pieces) + piece)):
+                    break
+                if step_i == 0 and piece.lstrip().startswith("["):
+                    in_lead_tag = True
+                if self.profile.quote_close and self.profile.quote_close in piece:
+                    before_q = piece.split(self.profile.quote_close, 1)[0]
+                    if before_q:
+                        pieces.append(before_q)
+                    closed_quote = True
+                    break
+                pieces.append(piece)
+                if in_lead_tag:
+                    if "]" in piece:
+                        in_lead_tag = False
+                elif piece.strip():
+                    saw_spoken = True
+
+                joined = "".join(pieces)
+                spoken_only = _BC_LEADING_TONE_RE.sub("", joined).strip()
+                if any(s in piece for s in ("。", "！", "？", "!", "?")) and len(spoken_only) >= 4:
+                    break
+                if "、" in piece and len(spoken_only) >= 6:
+                    break
+                p = self.driver.decode_tokens([tid], p, seq_id=self._seq_main, need_last_logit=True)
+
+            self.driver.seq_rm(self._seq_main, pos_before, -1)
+            self.pos0 = pos_before
+
+            clause = "".join(pieces).strip().lstrip(self.profile.quote_open)
+            return {
+                "ok": bool(clause),
+                "first_clause": clause,
+                "is_complete": closed_quote,
+                "gen_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def turn_cancel(self) -> Dict[str, Any]:
+        with self._lock:
+            self._feeder.end_turn(self._seq_main)
+            self._prosody.reset_turn()
+            if self.turn_audio_open:
+                rollback_pos = (
+                    self._kv_vision_img_end_pos
+                    if (self._kv_vision_open and self._kv_vision_img_end_pos is not None)
+                    else self.pos0_turn_start
+                )
+                self.driver.seq_rm(self._seq_main, rollback_pos, -1)
+                self.pos0 = rollback_pos
+                self.pos0_turn_start = rollback_pos
+                self.turn_audio_open = False
+                self._current_turn_has_vision = False
+            return {"ok": True, "pos0": self.pos0}
+
+    def turn_speak_stream(
+        self,
+        max_tokens: int = 180,
+        temperature: Optional[float] = None,
+        recent_bc: Optional[List[str]] = None,
+        prefill_text: str = "",
+        prefill_is_complete: bool = False,
+        steer_memo: str = "",
+    ) -> Iterator[Dict[str, Any]]:
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
+            self._speak_abort_event.clear()
+            raw_last_txt = self._feeder.last_text(self._seq_main)
+            emo_commit = self._prosody.last_snapshot.to_emotion_commit_tag() if self.is_text_only else ""
+            clean_bc = [w.strip() for w in (recent_bc or []) if w and w.strip()]
+            if raw_last_txt:
+                user_turn_text = f"{raw_last_txt}{emo_commit}" if emo_commit else raw_last_txt
+            elif clean_bc:
+                bc_plain = "・".join(_BC_LEADING_TONE_RE.sub("", w).strip() for w in clean_bc[-3:])
+                user_turn_text = f"（ユーザー発話 / 相槌:{bc_plain}）"
+            else:
+                user_turn_text = "（ユーザー発話）"
+            if self._kv_vision_open:
+                user_turn_text = f"[画面共有あり] {user_turn_text}"
+            self._feeder.end_turn(self._seq_main)
+            if not self.turn_audio_open:
+                yield {"event": "done", "text": "", "ttft_ms": 0.0}
+                return
+
+            self._is_speaking = True
+            self._lock.set_background_paused(True)
+            self._ai_turn_kind = "normal"
+            self._ai_turn_had_audio = not self.is_text_only
+            if self._current_turn_has_vision and self._latest_frame is not None:
+                self._prev_vision_frame = self._latest_frame
+                self._committed_vision_frames += 1
+            self._current_turn_has_vision = False
+            self._kv_vision_open = False
+            self._kv_vision_anchor_pos = None
+            self._kv_vision_img_end_pos = None
+            self.pos0_ai_start = self.pos0
+
+            note_toks = self._build_turn_close_note_tokens(clean_bc, steer_memo=steer_memo)
+            self._prosody.reset_turn()
+
+            first_pen: Optional[Dict[int, float]] = None
+            if clean_bc and not prefill_text:
+                first_pen = {}
+                for b_item in clean_bc[-2:]:
+                    first_pen.update(self._first_token_penalty(b_item, penalty=4.5))
+            tail_toks = [self.turn_tags["S"]] + self.close_bracket_quote_tokens
+            if prefill_text:
+                tail_toks += self.driver.tokenize(prefill_text, add_special=False, parse_special=False)
+            min_prefix_need = len(note_toks) + len(self.probe_tokens) + len(tail_toks) + len(self.turn_end_tokens)
+            if self._remaining_seq0() < min_prefix_need:
+                # Try dropping optional note_toks before falling back to emergency compaction
+                note_toks = []
+                min_prefix_need = len(self.probe_tokens) + len(tail_toks) + len(self.turn_end_tokens)
+            if self._remaining_seq0() < min_prefix_need:
+                # Emergency fallback: cannot fit response prefix on seq_main
+                self._is_speaking = False
+                self.turn_audio_open = False
+                self._compact_seq0_history(keep_recent_turns=4, summarize=False, preserve_vision=False)
+                yield {"event": "done", "text": "", "tool_calls": [], "ttft_ms": 0.0, "pos0": self.pos0, "aborted": True}
+                return
+
+            if note_toks:
+                self.pos0 = self.driver.decode_tokens(
+                    note_toks, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                )
+            self.pos0 = self.driver.decode_tokens(
+                self.probe_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+            )
+            self.pos0 = self.driver.decode_tokens(
+                tail_toks, self.pos0, seq_id=self._seq_main, need_last_logit=not prefill_is_complete
+            )
+            self.turn_audio_open = False
+
+            if prefill_is_complete:
+                self._is_speaking = False
+                if self._remaining_seq0() >= len(self.turn_end_tokens):
+                    self.pos0 = self.driver.decode_tokens(
+                        self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                    )
+                self.pos0_turn_start = self.pos0
+                if prefill_text.strip():
+                    self.turn_history.append((user_turn_text, prefill_text.strip()))
+                    if len(self.turn_history) > 16:
+                        self.turn_history = self.turn_history[-16:]
+                self._ensure_kv_headroom(needed=512, force_vision_trim=True)
+                yield {"event": "done", "text": "", "ttft_ms": 0.0, "pos0": self.pos0}
+                return
+
+            eff_max_tokens = self._safe_gen_budget(max_tokens, self._seq_main, reserve=len(self.turn_end_tokens) + 8)
+            next_tid = (
+                (
+                    self.driver.sample_next_penalized(temperature=temp, top_k=top_k, penalize_tokens=first_pen)
+                    if first_pen
+                    else self.driver.sample_next(temperature=temp, top_k=top_k)
+                )
+                if eff_max_tokens > 0
+                else -1
+            )
+
+        utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        tc_interceptor = _ToolCallStreamInterceptor()
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+        tool_calls_emitted: List[Dict[str, Any]] = []
+        aborted = False
+
+        try:
+            for _ in range(eff_max_tokens):
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                    aborted = True
+                    break
+                tid = next_tid
+                if tid < 0 or self.driver.is_eog(tid):
+                    break
+                piece = utf8_dec.decode(self.driver.token_to_bytes(tid), final=False)
+
+                with self._lock:
+                    if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                        aborted = True
+                        break
+                    if self._remaining_seq0() <= len(self.turn_end_tokens) + 4:
+                        break
+                    self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
+                    next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+                out_text, should_stop = filt.feed(piece)
+                if out_text:
+                    if "[memo" in out_text:
+                        out_text = out_text.split("[memo", 1)[0]
+                        should_stop = True
+                    spoken_chunk, new_calls = tc_interceptor.feed(out_text)
+                    if spoken_chunk:
+                        if first_tok_ms is None:
+                            first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        emitted_parts.append(spoken_chunk)
+                        yield {"event": "token", "text": spoken_chunk, "ttft_ms": first_tok_ms}
+                    for tc in new_calls:
+                        tool_calls_emitted.append(tc)
+                        yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+                        should_stop = True
+                if should_stop:
+                    break
+
+            rem_spoken, rem_calls = tc_interceptor.flush()
+            if rem_spoken and not aborted:
+                if first_tok_ms is None:
+                    first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                emitted_parts.append(rem_spoken)
+                yield {"event": "token", "text": rem_spoken, "ttft_ms": first_tok_ms}
+            for tc in rem_calls:
+                tool_calls_emitted.append(tc)
+                yield {"event": "tool_call", "name": tc["name"], "arguments": tc["arguments"]}
+        finally:
+            full_emitted = (prefill_text + "".join(emitted_parts)).strip()
+            with self._lock:
+                self._is_speaking = False
+                self._lock.set_background_paused(False)
+                if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
+                    if self._remaining_seq0() >= len(self.turn_end_tokens):
+                        self.pos0 = self.driver.decode_tokens(
+                            self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                        )
+                    self.pos0_turn_start = self.pos0
+                    self._last_turn_interrupted_spoken = None
+                    if full_emitted:
+                        self.turn_history.append((user_turn_text, full_emitted))
+                        if len(self.turn_history) > 16:
+                            self.turn_history = self.turn_history[-16:]
+                    # Only compact immediately if critically low (< 192 tokens); keep `pos0_ai_start`
+                    # intact during TTS playback so `turn_sync_interrupt` can fast-rollback via `seq_rm`.
+                    if self._remaining_seq0() < 192:
+                        self._ensure_kv_headroom(needed=384, force_vision_trim=True)
+                pos0_snap = self.pos0
+        yield {
+            "event": "done",
+            "text": "".join(emitted_parts).strip(),
+            "tool_calls": tool_calls_emitted,
+            "ttft_ms": first_tok_ms or 0.0,
+            "pos0": pos0_snap,
+            "aborted": aborted,
+        }
+
+    def turn_tool_result_stream(
+        self,
+        tool_name: str,
+        result_json: str,
+        max_tokens: int = 160,
+        temperature: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Inject a completed tool result into seq_id=0 KV and stream the spoken report."""
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        s_tag_char = self.profile.turn_tag_chars[2]
+
+        with self._lock:
+            self._speak_abort_event.set()
+            self._speak_gen_id += 1
+            my_gen_id = self._speak_gen_id
+            self._speak_abort_event.clear()
+            if self.turn_audio_open:
+                self._feeder.end_turn(self._seq_main)
+                self.driver.seq_rm(self._seq_main, self.pos0_turn_start, -1)
+                self.pos0 = self.pos0_turn_start
+                self.turn_audio_open = False
+                self._current_turn_has_vision = False
+            self._drop_pending_vision_slot_locked()
+
+            def _build_tool_toks(raw_json: str, max_chars: int) -> List[int]:
+                rj = raw_json if len(raw_json) <= max_chars else (raw_json[:max_chars] + "...（省略）")
+                msg = (
+                    f"[ツール実行結果: {tool_name}]\n{rj}\n"
+                    f"この結果をもとに、話し言葉で分かりやすく簡潔にユーザーへ報告してください。"
+                    f"（<tool_call> は出力しないでください）"
+                )
+                pstr = (
+                    self.profile.format_user_text_turn(msg)
+                    + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                    + f"{self.profile.probe_open_bracket}{s_tag_char}{self.profile.probe_close_bracket}{self.profile.quote_open}"
+                )
+                return self.driver.tokenize(pstr, add_special=False, parse_special=True)
+
+            toks = _build_tool_toks(result_json or "{}", max_chars=1200)
+            self._ensure_kv_headroom(needed=len(toks) + int(max_tokens) + 64, force_vision_trim=True)
+            if len(toks) + len(self.turn_end_tokens) + 32 > self._remaining_seq0():
+                toks = _build_tool_toks(result_json or "{}", max_chars=300)
+                if len(toks) + len(self.turn_end_tokens) + 32 > self._remaining_seq0():
+                    self._compact_seq0_history(keep_recent_turns=2, summarize=False, preserve_vision=False)
+            if len(toks) + len(self.turn_end_tokens) + 16 > self._remaining_seq0():
+                yield {"event": "done", "text": "", "ttft_ms": 0.0, "pos0": self.pos0, "aborted": True}
+                return
+
+            self._is_speaking = True
+            self._lock.set_background_paused(True)
+            self._ai_turn_kind = "tool_result"
+            self._ai_turn_had_audio = False
+            self.pos0_ai_start = self.pos0
+            self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=True)
+            eff_max_tokens = self._safe_gen_budget(max_tokens, self._seq_main, reserve=len(self.turn_end_tokens) + 8)
+            next_tid = self.driver.sample_next(temperature=temp, top_k=top_k) if eff_max_tokens > 0 else -1
+
+        filt = ThoughtStreamFilter(self.profile, expected_tag=s_tag_char)
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+        aborted = False
+
+        try:
+            for _ in range(eff_max_tokens):
+                if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                    aborted = True
+                    break
+                tid = next_tid
+                if tid < 0 or self.driver.is_eog(tid):
+                    break
+                piece = self.driver.token_to_piece(tid)
+
+                with self._lock:
+                    if self._speak_abort_event.is_set() or self._speak_gen_id != my_gen_id:
+                        aborted = True
+                        break
+                    if self._remaining_seq0() <= len(self.turn_end_tokens) + 4:
+                        break
+                    self.pos0 = self.driver.decode_tokens([tid], self.pos0, seq_id=self._seq_main, need_last_logit=True)
+                    next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+                out_text, should_stop = filt.feed(piece)
+                if out_text:
+                    if first_tok_ms is None:
+                        first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    emitted_parts.append(out_text)
+                    yield {"event": "token", "text": out_text, "ttft_ms": first_tok_ms}
+                if should_stop:
+                    break
+        finally:
+            full_emitted = "".join(emitted_parts).strip()
+            with self._lock:
+                self._is_speaking = False
+                self._lock.set_background_paused(False)
+                if not aborted and not self._speak_abort_event.is_set() and self._speak_gen_id == my_gen_id:
+                    if self._remaining_seq0() >= len(self.turn_end_tokens):
+                        self.pos0 = self.driver.decode_tokens(
+                            self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
+                        )
+                    self.pos0_turn_start = self.pos0
+                    self._last_turn_interrupted_spoken = None
+                    if full_emitted:
+                        self.turn_history.append((f"[ツール結果: {tool_name}]", full_emitted))
+                        if len(self.turn_history) > 16:
+                            self.turn_history = self.turn_history[-16:]
+                    self._ensure_kv_headroom(needed=512, force_vision_trim=True)
+                pos0_snap = self.pos0
+        yield {
+            "event": "done",
+            "text": full_emitted,
+            "ttft_ms": first_tok_ms or 0.0,
+            "pos0": pos0_snap,
+            "aborted": aborted,
+        }
+
+    def turn_sync_interrupt(
+        self,
+        action: str,
+        spoken_text: str = "",
+        steered_text: str = "",
+        user_note: str = "",
+    ) -> Dict[str, Any]:
+        """Synchronize seq_id=self._seq_main conversation KV after YIELD or STEER."""
+        self._speak_abort_event.set()
+        with self._lock:
+            t0 = time.perf_counter()
+            act = str(action or "").upper()
+            spoken_clean = (spoken_text or "").strip()
+            steered_clean = (steered_text or "").strip()
+            s_tag_char = self.profile.turn_tag_chars[2]
+            close_a = self.profile.audio_close(self.support_stream) if self._ai_turn_had_audio else ""
+            user_close = "" if self._ai_turn_kind == "tool_result" else f"{close_a}{self.profile.user_suffix}"
+
+            if self.pos0_ai_start >= self.pos0_sys and self.pos0 > self.pos0_ai_start:
+                self.driver.seq_rm(self._seq_main, self.pos0_ai_start, -1)
+                self.pos0 = self.pos0_ai_start
+                self.turn_audio_open = False
+                self._feeder.end_turn(self._seq_main)
+
+                if act == "YIELD":
+                    if self._ai_turn_kind == "proactive" and len(spoken_clean) <= 3:
+                        # Proactive comment was barely uttered before user spoke: close silently with [I]
+                        i_tag_char = self.profile.turn_tag_chars[3]
+                        rewrite = (
+                            f"{user_close}"
+                            f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                            f"{self.profile.probe_open_bracket}{i_tag_char}{self.profile.probe_close_bracket}"
+                            f"{self.profile.assistant_suffix}"
+                        )
+                        toks = self.driver.tokenize(rewrite, add_special=False, parse_special=True)
+                        self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=False)
+                        self.pos0_turn_start = self.pos0
+                        self.pos0_ai_start = self.pos0
+                    elif self._ai_turn_kind == "tool_result":
+                        # Tool result turn was rolled back before its user prompt; keep KV clean
+                        self.pos0_turn_start = self.pos0
+                        self.pos0_ai_start = self.pos0
+                    else:
+                        interrupted_body = (
+                            f"{spoken_clean}…（ここまで発話してユーザー割り込みにより中断）"
+                            if spoken_clean
+                            else "（発話前にユーザー割り込みにより中断）"
+                        )
+                        rewrite = (
+                            f"{user_close}"
+                            + self.profile.format_assistant_turn(s_tag_char, interrupted_body)
+                        )
+                        toks = self.driver.tokenize(rewrite, add_special=False, parse_special=True)
+                        self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=False)
+                        self.pos0_turn_start = self.pos0
+                        self.pos0_ai_start = self.pos0
+                        if self.turn_history:
+                            self.turn_history[-1] = (self.turn_history[-1][0], interrupted_body)
+                        else:
+                            self.turn_history.append(("（ユーザー発話）", interrupted_body))
+                        self._last_turn_interrupted_spoken = spoken_clean
+                elif act == "STEER":
+                    prior_body = spoken_clean or "（話し始め）"
+                    u_note = (user_note or "（AI発話中にユーザーが割り込んで話題を軌道修正）").strip()
+                    if self._ai_turn_kind == "tool_result":
+                        rewrite = (
+                            self.profile.format_user_text_turn(u_note)
+                            + self.profile.format_assistant_turn(s_tag_char, steered_clean)
+                        )
+                    else:
+                        rewrite = (
+                            f"{user_close}"
+                            + self.profile.format_assistant_turn(s_tag_char, prior_body)
+                            + self.profile.format_user_text_turn(u_note)
+                            + self.profile.format_assistant_turn(s_tag_char, steered_clean)
+                        )
+                    toks = self.driver.tokenize(rewrite, add_special=False, parse_special=True)
+                    self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=False)
+                    self.pos0_turn_start = self.pos0
+                    self.pos0_ai_start = self.pos0
+                    if self.turn_history:
+                        self.turn_history[-1] = (self.turn_history[-1][0], prior_body)
+                    else:
+                        self.turn_history.append(("（ユーザー発話）", prior_body))
+                    if steered_clean:
+                        self.turn_history.append((u_note, steered_clean))
+                        if len(self.turn_history) > 16:
+                            self.turn_history = self.turn_history[-16:]
+            elif act == "YIELD" and self.turn_history:
+                # Fallback if `_compact_seq0_history()` already ran before interrupt:
+                # rewrite the last turn in `turn_history` to ONLY `spoken_clean` and rebuild seq_id=0
+                # so unplayed clauses NEVER leak into subsequent turns!
+                interrupted_body = (
+                    f"{spoken_clean}…（ここまで発話してユーザー割り込みにより中断）"
+                    if spoken_clean
+                    else "（発話前にユーザー割り込みにより中断）"
+                )
+                self.turn_history[-1] = (self.turn_history[-1][0], interrupted_body)
+                self._compact_seq0_history(keep_recent_turns=6, summarize=False, preserve_vision=True)
+                self._last_turn_interrupted_spoken = spoken_clean
+
+            self._speak_abort_event.clear()
+            self._ensure_kv_headroom(needed=512, force_vision_trim=True)
+            return {
+                "ok": True,
+                "action": act,
+                "pos0": self.pos0,
+                "sync_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def turn_memo_inject(self, memo_text: str) -> Dict[str, Any]:
+        """Split-Brain Route A: Inject a 1-line `[memo: ...]` cue into seq_id=0 during idle silence."""
+        clean = (memo_text or "").strip()
+        if not clean or clean.upper().startswith("NONE"):
+            return {"ok": False, "injected": False, "reason": "empty"}
+        if not clean.startswith("[memo:"):
+            clean = f"[memo: {clean}]"
+        with self._lock:
+            t0 = time.perf_counter()
+            if self.turn_audio_open or self._is_speaking:
+                return {"ok": False, "injected": False, "reason": "busy"}
+            i_tag = self.profile.turn_tag_chars[3]
+            memo_turn = (
+                self.profile.format_user_text_turn(clean)
+                + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+                + f"{self.profile.probe_open_bracket}{i_tag}{self.profile.probe_close_bracket}"
+                + f"{self.profile.assistant_suffix}"
+            )
+            toks = self.driver.tokenize(memo_turn, add_special=False, parse_special=True)
+            if self._remaining_seq0() < len(toks) + 128:
+                return {"ok": False, "injected": False, "reason": "kv_low"}
+            self.pos0 = self.driver.decode_tokens(toks, self.pos0, seq_id=self._seq_main, need_last_logit=False)
+            self.pos0_turn_start = self.pos0
+            self.pos0_ai_start = self.pos0
+            return {
+                "ok": True,
+                "injected": True,
+                "tokens_added": len(toks),
+                "pos0": self.pos0,
+                "inject_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def turn_board_sync(
+        self,
+        summary: str = "",
+        intent: str = "",
+        user_transcript: str = "",
+        steer: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Split-Brain Route B: Sync the committed Thought-Board from the independent Thinker model
+        into `rolling_summary` and backfill `turn_history`'s user transcript for accurate compaction.
+        """
+        with self._lock:
+            parts: List[str] = []
+            if summary.strip():
+                parts.append(summary.strip())
+            if intent.strip():
+                parts.append(f"現在の意図: {intent.strip()}")
+            if parts:
+                self.rolling_summary = "\n".join(parts)[:360]
+            u_clean = (user_transcript or "").strip()
+            backfilled = False
+            if u_clean and self.turn_history:
+                last_u, last_a = self.turn_history[-1]
+                if last_u.startswith("（ユーザー発話") or last_u.startswith("[画面共有あり] （ユーザー発話"):
+                    prefix = "[画面共有あり] " if last_u.startswith("[画面共有あり]") else ""
+                    self.turn_history[-1] = (f"{prefix}{u_clean}", last_a)
+                    backfilled = True
+            return {
+                "ok": True,
+                "backfilled_transcript": backfilled,
+                "summary_len": len(self.rolling_summary),
+                "pos0": self.pos0,
+            }
+
+    # ------------------------------------------------------------------
+    # Overlap Control on seq_id=self._seq_ovl (zero impact on seq_id=self._seq_main)
+    # ------------------------------------------------------------------
+    def overlap_begin(self, ai_spoken: str, ai_remaining: str) -> Dict[str, Any]:
+        with self._lock:
+            t0 = time.perf_counter()
+            self._feeder.end_turn(self._seq_ovl)
+            self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
+            self.pos1 = self.pos1_sys
+
+            spoken_trim = (ai_spoken or "")[-200:]
+            remaining_trim = (ai_remaining or "")[:200]
+            open_prefix = (
+                self.profile.overlap_text_open(ai_spoken=spoken_trim, ai_remaining=remaining_trim)
+                if self.is_text_only
+                else self.profile.overlap_audio_open(
+                    ai_spoken=spoken_trim,
+                    ai_remaining=remaining_trim,
+                    supports_audio_stream=self.support_stream,
+                )
+            )
+            self.pos1 = self._feeder.begin_turn(
+                seq_id=self._seq_ovl,
+                start_pos=self.pos1,
+                step_ms=self.step_ms,
+                open_prefix=open_prefix,
+            )
+            self.overlap_active = True
+            return {
+                "ok": self.overlap_active,
+                "pos1": self.pos1,
+                "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    def overlap_push_probe(
+        self,
+        pcm_f32_bytes: bytes = b"",
+        text: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            t0 = time.perf_counter()
+            if not self.overlap_active:
+                return {"probed": False, "error": "overlap_not_active"}
+
+            if self._remaining_seq1() < len(self.probe_tokens) + 32:
+                return {
+                    "probed": False,
+                    "kv_full": True,
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
+            self.pos1, n_rows, extra_meta = self._feeder.push_and_sync(
+                seq_id=self._seq_ovl,
+                current_pos=self.pos1,
+                pcm_f32_bytes=pcm_f32_bytes,
+                text=text,
+            )
+            if n_rows <= 0:
+                res_empty: Dict[str, Any] = {
+                    "probed": False,
+                    "n_rows": int(n_rows),
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+                res_empty.update(extra_meta)
+                return res_empty
+
+            if self._remaining_seq1() < len(self.probe_tokens) + 4:
+                return {
+                    "probed": False,
+                    "kv_full": True,
+                    "n_rows": int(n_rows),
+                    "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
+            pos1_before_probe = self.pos1
+            self.driver.decode_tokens(self.probe_tokens, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
+            logits_map = self.driver.get_logits_subset(list(self.overlap_tags.values()))
+            raw = {k: logits_map[tid] for k, tid in self.overlap_tags.items()}
+            mv = max(raw.values())
+            exps = {k: math.exp(v - mv) for k, v in raw.items()}
+            z = sum(exps.values())
+            probs = {k: exps[k] / z for k in raw}
+            p_int = 1.0 - probs["C"]
+            if p_int < self.profile.calibration.overlap_int_threshold:
+                action = "CONTINUE"
+            else:
+                top_int = max(("H", "Y", "T"), key=lambda k: probs[k])
+                action = {"H": "HOLD", "Y": "YIELD", "T": "STEER"}[top_int]
+
+            self.driver.seq_rm(self._seq_ovl, pos1_before_probe, -1)
+            self.pos1 = pos1_before_probe
+
+            out: Dict[str, Any] = {
+                "probed": True,
+                "n_rows": int(n_rows),
+                "p_c": round(probs["C"], 4),
+                "p_h": round(probs["H"], 4),
+                "p_y": round(probs["Y"], 4),
+                "p_t": round(probs["T"], 4),
+                "p_int": round(p_int, 4),
+                "action": action,
+                "step_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            out.update(extra_meta)
+            return out
+
+    def overlap_steer_stream(
+        self,
+        max_tokens: int = 120,
+        temperature: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        t0 = time.perf_counter()
+        temp = self.profile.calibration.default_temperature if temperature is None else float(temperature)
+        top_k = self.profile.calibration.default_top_k
+        t_tag_char = self.profile.overlap_tag_chars[3]
+
+        self._speak_abort_event.set()
+        with self._lock:
+            self._steer_abort_event.clear()
+            self._feeder.end_turn(self._seq_ovl)
+            if not self.overlap_active:
+                yield {"event": "done", "text": "", "ttft_ms": 0.0}
+                return
+
+            steer_tail = [self.overlap_tags["T"]] + self.close_bracket_quote_tokens
+            if self._remaining_seq1() < len(self.probe_tokens) + len(steer_tail) + 8:
+                self.overlap_active = False
+                self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
+                self.pos1 = self.pos1_sys
+                yield {"event": "done", "text": "", "ttft_ms": 0.0}
+                return
+
+            self.pos1 = self.driver.decode_tokens(
+                self.probe_tokens, self.pos1, seq_id=self._seq_ovl, need_last_logit=False
+            )
+            self.pos1 = self.driver.decode_tokens(
+                steer_tail,
+                self.pos1,
+                seq_id=self._seq_ovl,
+                need_last_logit=True,
+            )
+            eff_max_tokens = self._safe_gen_budget(max_tokens, self._seq_ovl, reserve=4)
+            next_tid = self.driver.sample_next(temperature=temp, top_k=top_k) if eff_max_tokens > 0 else -1
+
+        filt = ThoughtStreamFilter(self.profile, expected_tag=t_tag_char)
+        first_tok_ms: Optional[float] = None
+        emitted_parts: List[str] = []
+
+        for _ in range(eff_max_tokens):
+            if self._steer_abort_event.is_set():
+                break
+            tid = next_tid
+            if tid < 0 or self.driver.is_eog(tid):
+                break
+            piece = self.driver.token_to_piece(tid)
+
+            with self._lock:
+                if self._steer_abort_event.is_set() or not self.overlap_active:
+                    break
+                if self._remaining_seq1() <= 2:
+                    break
+                self.pos1 = self.driver.decode_tokens([tid], self.pos1, seq_id=self._seq_ovl, need_last_logit=True)
+                next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+            out_text, should_stop = filt.feed(piece)
+            if out_text:
+                if first_tok_ms is None:
+                    first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                emitted_parts.append(out_text)
+                yield {"event": "token", "text": out_text, "ttft_ms": first_tok_ms}
+            if should_stop:
+                break
+
+        with self._lock:
+            self.overlap_active = False
+            self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
+            self.pos1 = self.pos1_sys
+        yield {
+            "event": "done",
+            "text": "".join(emitted_parts).strip(),
+            "ttft_ms": first_tok_ms or 0.0,
+        }
+
+    def overlap_end(self) -> Dict[str, Any]:
+        self._steer_abort_event.set()
+        with self._lock:
+            self._feeder.end_turn(self._seq_ovl)
+            self.overlap_active = False
+            self.driver.seq_rm(self._seq_ovl, self.pos1_sys, -1)
+            self.pos1 = self.pos1_sys
+            return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Preemptive Background Thinker on seq_id=self._seq_think (Thinking=ON)
+    # ------------------------------------------------------------------
+    def _think_open_close_markers(self) -> Tuple[str, str]:
+        if self.profile.name == "gemma4":
+            return "<|channel>thought\n", "<channel|>"
+        return "<think>\n", "</think>"
+
+    def think_chat_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        max_tokens: int = 180,
+        temperature: float = 0.1,
+        enable_thinking: bool = True,
+        think_max_tokens: int = 128,
+    ) -> Iterator[str]:
+        """
+        Preemptive single-model Thinker on seq_id=2.
+        Runs in short background lock slices (32-tok prefill / 1-tok decode) so seq_id=0/1
+        foreground audio/text probes & speech generation are never blocked for more than ~15-25ms.
+        """
+        if not self._enable_think_seq:
+            raise RuntimeError("seq_id=2 Thinker is not enabled (start server with --enable-think-seq)")
+
+        t0 = time.perf_counter()
+        self._think_gen_id += 1
+        my_gen_id = self._think_gen_id
+        self._think_abort_event.clear()
+
+        sys_parts: List[str] = []
+        user_parts: List[str] = []
+        for m in messages or []:
+            role = str(m.get("role", "")).strip().lower()
+            content = str(m.get("content", "") or "")
+            if role == "system":
+                sys_parts.append(content)
+            elif role == "user":
+                user_parts.append(content)
+            elif role == "assistant":
+                user_parts.append(f"[assistant]\n{content}")
+
+        sys_text = "\n\n".join(p for p in sys_parts if p.strip())
+        user_text = "\n\n".join(p for p in user_parts if p.strip())
+
+        think_open, think_close = self._think_open_close_markers()
+        if enable_thinking:
+            asst_prefix = f"{self.profile.assistant_prefix}{think_open}"
+        else:
+            asst_prefix = f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
+
+        user_prompt = f"{self.profile.format_user_text_turn(user_text)}{asst_prefix}"
+
+        def _is_aborted() -> bool:
+            return self._think_abort_event.is_set() or self._think_gen_id != my_gen_id
+
+        with self._think_op_lock:
+            if _is_aborted():
+                return
+
+            # 1. Cache system prompt on seq_id=2 once (zero re-prefill on subsequent calls!)
+            eff_sys_text = f"<|think|>\n{sys_text}" if (enable_thinking and self.profile.name == "gemma4") else sys_text
+            if eff_sys_text != self._think_sys_text or self.pos2_sys <= 0:
+                sys_toks = self.driver.tokenize(
+                    self.profile.format_system_turn(eff_sys_text),
+                    add_special=self.profile.add_bos_on_system,
+                    parse_special=True,
+                )
+                with self._lock.background():
+                    if _is_aborted():
+                        return
+                    self.driver.seq_rm(self._seq_think, 0, -1)
+                    self.pos2 = 0
+                    self.pos2_sys = 0
+                pos = 0
+                for i in range(0, len(sys_toks), 12):
+                    if _is_aborted():
+                        return
+                    chunk = sys_toks[i : i + 12]
+                    with self._lock.background():
+                        if _is_aborted():
+                            return
+                        pos = self.driver.decode_tokens(chunk, pos, seq_id=self._seq_think, need_last_logit=False)
+                self.pos2_sys = pos
+                self.pos2 = pos
+                self._think_sys_text = eff_sys_text
+            else:
+                with self._lock.background():
+                    if _is_aborted():
+                        return
+                    self.driver.seq_rm(self._seq_think, self.pos2_sys, -1)
+                    self.pos2 = self.pos2_sys
+
+            # 2. Chunked preemptive prefill of user prompt + Thinking=ON assistant header
+            u_toks = self.driver.tokenize(user_prompt, add_special=False, parse_special=True)
+            rem_seq2 = max(0, int(self.n_ctx_seq) - int(self.pos2_sys) - 64)
+            if len(u_toks) > rem_seq2:
+                u_toks = u_toks[-max(64, rem_seq2) :]
+
+            pos = self.pos2_sys
+            next_tid = -1
+            temp = max(0.0, float(temperature))
+            top_k = 24
+            for i in range(0, len(u_toks), 12):
+                if _is_aborted():
+                    return
+                chunk = u_toks[i : i + 12]
+                is_last = (i + len(chunk)) >= len(u_toks)
+                with self._lock.background():
+                    if _is_aborted():
+                        return
+                    pos = self.driver.decode_tokens(chunk, pos, seq_id=self._seq_think, need_last_logit=is_last)
+                    self.pos2 = pos
+                    if is_last:
+                        next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+            if _is_aborted() or next_tid < 0:
+                return
+
+            # 3. Preemptive 1-token decode loop (Thinking=ON -> close marker -> answer stream)
+            # Every slice atomically decodes the current token AND samples the next token while
+            # holding the lock so foreground seq_id=0/1 probes can never clobber seq_id=2's logits.
+            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            in_thought = bool(enable_thinking)
+            thought_toks = 0
+            ans_toks = 0
+            think_budget = max(16, int(think_max_tokens)) if enable_thinking else 0
+            ans_budget = max(16, int(max_tokens))
+            total_limit = think_budget + ans_budget + 8
+            thought_buf = ""
+            close_force_toks = self.driver.tokenize(f"\n{think_close}\n", add_special=False, parse_special=True)
+
+            try:
+                for _ in range(total_limit):
+                    if _is_aborted():
+                        break
+                    if self.pos2 + 8 >= self.n_ctx_seq:
+                        break
+
+                    # If Thinking=ON hits its token budget without closing, force-close the thought channel
+                    if in_thought and thought_toks >= think_budget:
+                        in_thought = False
+                        thought_buf = ""
+                        if close_force_toks and (self.pos2 + len(close_force_toks) + 4) < self.n_ctx_seq:
+                            with self._lock.background():
+                                if _is_aborted():
+                                    break
+                                self.pos2 = self.driver.decode_tokens(
+                                    close_force_toks,
+                                    self.pos2,
+                                    seq_id=self._seq_think,
+                                    need_last_logit=True,
+                                )
+                                next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+                        continue
+
+                    tid = next_tid
+                    if tid < 0 or self.driver.is_eog(tid):
+                        break
+
+                    with self._lock.background():
+                        if _is_aborted():
+                            break
+                        raw_b = self.driver.token_to_bytes(tid)
+                        self.pos2 = self.driver.decode_tokens(
+                            [tid], self.pos2, seq_id=self._seq_think, need_last_logit=True
+                        )
+                        next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
+
+                    piece = utf8_dec.decode(raw_b, final=False)
+                    if not piece:
+                        continue
+
+                    if in_thought:
+                        thought_toks += 1
+                        thought_buf += piece
+                        if think_close in thought_buf:
+                            after = thought_buf.split(think_close, 1)[1]
+                            in_thought = False
+                            thought_buf = ""
+                            if after:
+                                ans_toks += 1
+                                yield after
+                        elif len(thought_buf) > 128:
+                            thought_buf = thought_buf[-64:]
+                    else:
+                        if "<|turn>" in piece or "<turn|>" in piece or "<|im_end|>" in piece:
+                            break
+                        ans_toks += 1
+                        yield piece
+                        if ans_toks >= ans_budget:
+                            break
+            finally:
+                with self._lock.background():
+                    try:
+                        self.driver.seq_rm(self._seq_think, self.pos2_sys, -1)
+                        self.pos2 = self.pos2_sys
+                    except Exception:
+                        pass
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[Seq2-Think] mode={'thinking_on' if enable_thinking else 'thinking_off'} "
+                    f"thought_toks={thought_toks} ans_toks={ans_toks} aborted={_is_aborted()} ({dt_ms:.0f}ms)",
+                    flush=True,
+                )
+
+    def close(self) -> None:
+        self._speak_abort_event.set()
+        self._steer_abort_event.set()
+        with self._lock:
+            self._feeder.end_turn(self._seq_main)
+            self._feeder.end_turn(self._seq_ovl)
+            if self._asr_engine is not None and hasattr(self._asr_engine, "close"):
+                try:
+                    self._asr_engine.close()
+                except Exception:
+                    pass
+            if self._owns_driver:
+                self.driver.close()
+
+    @classmethod
+    def from_config(cls, config: DuplexKitConfig) -> "StreamingKVBrain":
+        """Build an in-process Single-model multi-seq TextKV brain from DuplexKitConfig."""
+        return cls(
+            model_path=config.llm.resolved_model_path(),
+            mmproj_path="",
+            llama_dir=config.llm.resolved_llama_dir(),
+            rocm_bin=config.llm.resolved_rocm_bin(),
+            n_ctx=config.llm.n_ctx,
+            profile_name=config.llm.profile,
+            n_seq_max=3 if config.thinker.enabled else 2,
+            enable_think_seq=config.thinker.enabled,
+            asr_backend="speech_cpp",
+            asr_endpoint=config.asr.resolved_endpoint_url(),
+            asr_language=config.asr.language,
+            force_text_audio=True,
+            enable_prosody=config.audio.enable_prosody,
+            system_template=config.prompts.load_foreground_system(),
+        )
