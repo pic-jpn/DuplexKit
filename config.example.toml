@@ -36,7 +36,7 @@ rocm_bin = ""
 # Model KV profile ("auto" detects from GGUF metadata)
 profile = "auto"
 # Total KV cache context size shared across seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
-n_ctx = 6144
+n_ctx = 12288
 # Number of GPU layers (-1 = all layers on GPU)
 n_gpu_layers = -1
 # Foreground sampling temperature
@@ -84,23 +84,27 @@ frame_rate = 12.5
 crossfade_ms = 10.0
 # Lightweight pure-NumPy prosody & cadence analyzer
 enable_prosody = true
+# Optional MaAI Japanese VAP (CPU acoustic End-of-Turn detector; auto-disabled if `maai` is not installed)
+enable_vap = true
 
 [duplex]
 # VAD / Barge-in / Backchannel tuning
 vad_rms_threshold = 0.007
 barge_in_rms_threshold = 0.014
-barge_in_provisional_duck_gain = 0.82
+barge_in_provisional_duck_gain = 0.55
 backchannel_gain = 0.72
 backchannel_max_duration_sec = 1.65
 backchannel_soft_duck_gain = 0.74
 first_clause_min_comma_len = 6
 second_clause_min_comma_len = 18
 comma_pause_after_sec = 0.06
-clause_batch_chars = 26
+clause_batch_chars = 44
 # Max characters per single TTS synthesis call (keeps zero-shot reference voice stable on long replies)
-tts_max_clause_chars = 28
+tts_max_clause_chars = 48
 
 # Streaming KV probe thresholds (can be refined by model profile calibration)
+# OpenAI Realtime compatible turn-taking eagerness: "low" (patient / long monologue), "medium" (balanced), "high" (snappy)
+turn_eagerness = "medium"
 chunk_frames = 3
 speak_prob_threshold = 0.75
 speak_prob_paused_threshold = 0.52
@@ -109,7 +113,7 @@ bc_min_turn_frames = 11
 bc_cooldown_frames = 25
 bc_delta_abs_min = -3.8
 bc_delta_spike_min = 1.6
-overlap_start_voiced_frames = 3
+overlap_start_voiced_frames = 2
 overlap_int_threshold = 0.20
 overlap_max_hold_frames = 5
 overlap_yield_voiced_frames = 6

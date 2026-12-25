@@ -271,6 +271,19 @@
           chk.dataset.cfgKey = item.key;
           chk.dataset.cfgType = "boolean";
           tdVal.appendChild(chk);
+        } else if (item.type === "select" && Array.isArray(item.options)) {
+          const sel = document.createElement("select");
+          sel.className = "cfg-select";
+          for (const optVal of item.options) {
+            const opt = document.createElement("option");
+            opt.value = String(optVal);
+            opt.textContent = String(optVal);
+            sel.appendChild(opt);
+          }
+          sel.value = String(item.value);
+          sel.dataset.cfgKey = item.key;
+          sel.dataset.cfgType = "select";
+          tdVal.appendChild(sel);
         } else {
           const inp = document.createElement("input");
           inp.type = "number";
@@ -303,6 +316,8 @@
       const typ = el.dataset.cfgType;
       if (typ === "boolean") {
         values[key] = Boolean(el.checked);
+      } else if (typ === "select") {
+        values[key] = String(el.value);
       } else if (typ === "integer") {
         values[key] = parseInt(el.value, 10);
       } else {

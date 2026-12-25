@@ -329,8 +329,9 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
         body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         wav_bytes = self._post_tts_json(body_bytes, background=background)
 
-        base_wav_24k = self.normalizer.normalize_waveform(self.normalizer.decode_wav_bytes(wav_bytes))
-        base_wav_24k = self._clean_tts_tail_noise(base_wav_24k, sample_rate=self.sample_rate)
+        decoded_24k = self.normalizer.decode_wav_bytes(wav_bytes)
+        cleaned_24k = self._clean_tts_tail_noise(decoded_24k, sample_rate=self.sample_rate)
+        base_wav_24k = self.normalizer.normalize_waveform(cleaned_24k)
         if allow_cache:
             self._cache_put(cache_k, base_wav_24k)
         if st.gain != 1.0:
@@ -394,11 +395,14 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
             else:
                 break
 
-        # 自然な語尾余韻 40ms を残してカットし、末尾 15ms をコサインフェードアウト
+        # 自然な語尾余韻 40ms を残してカットし、先頭 8ms フェードイン + 末尾 15ms コサインフェードアウト
         end_sample = min(wav.numel(), (last_idx + 1) * frame + int(0.040 * sample_rate))
         if end_sample < int(0.18 * sample_rate):
             return wav_3d
         out = wav[:end_sample].clone()
+        fade_in_len = min(int(0.008 * sample_rate), out.numel() // 8)
+        if fade_in_len > 1:
+            out[:fade_in_len] *= torch.sin(torch.linspace(0.0, math.pi * 0.5, steps=fade_in_len))
         fade_len = min(int(0.015 * sample_rate), out.numel() // 4)
         if fade_len > 1:
             out[-fade_len:] *= torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=fade_len))
@@ -600,8 +604,9 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
         wav_bytes = self._post_tts_json(body_bytes, background=background)
 
-        base_wav_24k = self.normalizer.normalize_waveform(self.normalizer.decode_wav_bytes(wav_bytes))
-        base_wav_24k = self._clean_tts_tail_noise(base_wav_24k, sample_rate=self.sample_rate)
+        decoded_24k = self.normalizer.decode_wav_bytes(wav_bytes)
+        cleaned_24k = self._clean_tts_tail_noise(decoded_24k, sample_rate=self.sample_rate)
+        base_wav_24k = self.normalizer.normalize_waveform(cleaned_24k)
         if allow_cache:
             self._cache_put(cache_k, base_wav_24k)
         if st.gain != 1.0:
@@ -849,6 +854,13 @@ class StreamingVocalCordBuffer:
         """相槌以外の本編AI応答を発声中かどうかを返す (相槌再生中はユーザー発話継続をBarge-inと誤認しない)."""
         with self._lock:
             return any(not f.is_backchannel for f in self.frame_queue)
+
+    @property
+    def buffered_turn_seconds(self) -> float:
+        """現在キューに積まれている本編AI応答（相槌除く）の未再生秒数を返す."""
+        with self._lock:
+            n_frames = sum(1 for f in self.frame_queue if not f.is_backchannel)
+        return float(n_frames) * float(self.config.frame_duration_sec)
 
     @property
     def is_playing_backchannel_only(self) -> bool:
