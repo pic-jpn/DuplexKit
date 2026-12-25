@@ -12,6 +12,7 @@ from .text_cues import (
     is_direct_question_or_command_text,
     is_pure_user_backchannel,
     is_user_backchannel_prefix,
+    is_user_reaction_backchannel,
 )
 
 __all__ = [
@@ -29,4 +30,5 @@ __all__ = [
     "is_direct_question_or_command_text",
     "is_pure_user_backchannel",
     "is_user_backchannel_prefix",
+    "is_user_reaction_backchannel",
 ]

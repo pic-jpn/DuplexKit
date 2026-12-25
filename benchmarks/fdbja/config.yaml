@@ -1,0 +1,47 @@
+# Full-Duplex-Bench-JA configuration for DuplexKit
+# Corpus: IngCrowd/japanese-themed-dialogue (layout: generic)
+
+corpus:
+  layout: generic
+  root: eval_outputs/fdbja/corpus
+  eval_dir: eval_outputs/fdbja/eval
+
+tasks:
+  - pause
+  - smooth_tt
+
+detection:
+  clip_seconds: 20.0
+  clips_per_task: 6
+  seed: 42
+  boundaries: audio
+  system_activity: audio
+  smooth_tt:
+    min_a_duration: 2.0
+    min_b_duration: 2.0
+    max_gap: 0.8
+
+asr:
+  backend: reazonspeech_k2
+  device: cpu
+
+metrics:
+  vap_distance:
+    enabled: false
+  pause_response:
+    enabled: true
+
+output:
+  dir: eval_outputs/fdbja/results
+
+models:
+  - name: duplexkit
+    adapter: benchmarks.fdbja.duplexkit_adapter:DuplexKitRealtimeAdapter
+    url: ws://127.0.0.1:8000/v1/realtime
+    voice: spk_bright_assistant
+    server_aec: false
+    eagerness: medium
+    silence_after_s: 5.0
+    timeline: playout
+  - name: silence
+    adapter: silence

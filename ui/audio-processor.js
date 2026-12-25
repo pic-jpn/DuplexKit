@@ -19,14 +19,15 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
     this.inFramePos = 0;
 
     // Output (24kHz -> context sampleRate) ring buffer
-    this.outRingSize = Math.ceil(sampleRate * 1.6); // 1.6s capacity
+    this.outRingSize = Math.ceil(sampleRate * 2.0); // 2.0s capacity
     this.outRing = new Float32Array(this.outRingSize);
     this.outReadPos = 0;
     this.outWritePos = 0;
     this.outAvailable = 0;
-    this.maxBufferedSamples = Math.ceil(sampleRate * 0.64); // cap latency at ~640ms
-    this.prebufferSamples = Math.ceil(sampleRate * 0.016); // 16ms low-latency anti-jitter cushion on speech start
+    this.maxBufferedSamples = Math.ceil(sampleRate * 1.2); // avoid premature drops during long replies
+    this.prebufferSamples = Math.ceil(sampleRate * 0.048); // 48ms anti-jitter cushion to prevent underrun clicks
     this.isDraining = false;
+    this.outPrevSample = 0;
 
     this.outMeterAcc = 0;
     this.outMeterCount = 0;
@@ -70,11 +71,11 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
     }
 
     for (let i = 0; i < dstLen; i++) {
-      const srcIdx = i * ratio;
+      const srcIdx = i * ratio - 1.0 + ratio;
       const i0 = Math.floor(srcIdx);
       const frac = srcIdx - i0;
-      const s0 = samples24k[Math.min(i0, srcLen - 1)];
-      const s1 = samples24k[Math.min(i0 + 1, srcLen - 1)];
+      const s0 = i0 < 0 ? this.outPrevSample : samples24k[Math.min(i0, srcLen - 1)];
+      const s1 = i0 + 1 < 0 ? this.outPrevSample : samples24k[Math.min(i0 + 1, srcLen - 1)];
       const val = s0 + (s1 - s0) * frac;
 
       if (this.outAvailable < this.outRingSize) {
@@ -83,6 +84,7 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
         this.outAvailable++;
       }
     }
+    this.outPrevSample = samples24k[srcLen - 1];
   }
 
   process(inputs, outputs) {

@@ -31,7 +31,7 @@ class _SimpleAudioVAD:
         barge_in_rms_threshold: float = 0.018,
     ):
         self.sample_rate = sample_rate
-        self.base_vad_rms = max(0.010, float(vad_rms_threshold))
+        self.base_vad_rms = max(0.006, float(vad_rms_threshold))
         self.base_barge_in_rms = max(0.013, float(barge_in_rms_threshold))
         self.noise_floor_rms = 0.003
         self.primary_speaker_rms = 0.045

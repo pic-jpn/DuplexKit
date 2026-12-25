@@ -439,6 +439,9 @@ class DuplexAPIServer:
         was_ai_speaking = False
 
         def _session_object() -> Dict[str, Any]:
+            eff_eagerness = getattr(session, "turn_eagerness", None) or getattr(
+                self.engine, "turn_eagerness", "medium"
+            )
             return {
                 "id": session_id,
                 "object": "realtime.session",
@@ -448,12 +451,13 @@ class DuplexAPIServer:
                 "voice": session.speaker_profile.speaker_id,
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
-                "turn_detection": {"type": "server_vad"},
+                "turn_detection": {"type": "semantic_vad", "eagerness": eff_eagerness},
                 "duplex": {
                     "sample_rate": self.config.sample_rate,
                     "samples_per_frame": spf,
                     "thinker_enabled": bool(self.engine.split_brain_enabled),
                     "server_aec": bool(audio_io.enable_aec),
+                    "turn_eagerness": eff_eagerness,
                 },
             }
 
@@ -713,6 +717,21 @@ class DuplexAPIServer:
                     if "server_aec" in duplex_ext:
                         audio_io.enable_aec = bool(duplex_ext["server_aec"])
 
+                    # OpenAI Realtime compatible turn_detection.eagerness ("low" | "medium" | "high" | "auto")
+                    td_cfg = sess_cfg.get("turn_detection")
+                    if not isinstance(td_cfg, dict):
+                        td_cfg = ((sess_cfg.get("audio") or {}).get("input") or {}).get("turn_detection")
+                    req_eagerness = None
+                    if isinstance(td_cfg, dict) and td_cfg.get("eagerness"):
+                        req_eagerness = str(td_cfg["eagerness"])
+                    elif "turn_eagerness" in duplex_ext:
+                        req_eagerness = str(duplex_ext["turn_eagerness"])
+                    new_eagerness = (
+                        self.engine._normalize_eagerness(req_eagerness)
+                        if req_eagerness
+                        else getattr(session, "turn_eagerness", None)
+                    )
+
                     if (
                         new_ref
                         and new_ref != default_ref_wav
@@ -739,6 +758,8 @@ class DuplexAPIServer:
                         speaker_id=new_spk,
                         ref_wav_path=new_ref,
                     )
+                    if new_eagerness:
+                        session.turn_eagerness = new_eagerness
                     last_latency_count = len(session.turn_latency_logs)
                     was_ai_speaking = False
                     await ws.send_json(

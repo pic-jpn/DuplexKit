@@ -10,25 +10,34 @@ from ..audio.audio_utils import _REQUEST_TE_EXCLUDE_RE, is_hesitation_filler_tex
 _PUNCT_SPACE_RE = re.compile(r"[\s、。，・！!？?….,]+")
 _ELONG_MULTI_RE = re.compile(r"ー{2,}")
 
-_USER_BC_UNIT = (
+_USER_CONTINUER_UNIT = (
     r"(?:うーん|うん+|んー|ん+|はい+|ええ+|え[ーえぇ]?|"
     r"へ[ーえぇ]+|ふーん|ふん+|ふむ+|"
     r"なるほど(?:ね[ーえぇ]?)?|そっか[ーあぁ]?|そうか[ーあぁ]?|そうそう|"
     r"そうだ(?:ね[ーえぇ]?|よね[ーえぇ]?|な[ーあぁ]?)|"
     r"そうです(?:ね[ーえぇ]?|よね[ーえぇ]?)|"
-    r"そうなんだ[ーあぁ]?|そうなんです(?:ね[ーえぇ]?)|"
+    r"そうなんだ(?:ね|よね)?[ーあぁ]?|そうなんです(?:ね[ーえぇ]?|よね[ーえぇ]?)|"
     r"たしかに[ーいぃ]?|確かに[ーいぃ]?|"
-    r"わかる[ーうぅ]?|わかります[ーうぅ]?|"
+    r"わかる[ーうぅ]?|わかります[ーうぅ]?|わかるわ[ーあぁ]?|"
     r"ほんと(?:に|ですか)?|本当(?:に|ですか)?|"
     r"まじ(?:で|ですか)?|マジ(?:で|ですか)?|"
-    r"すごー?い|いいね[ーえぇ]?|いいじゃん|"
+    r"すご[ーいっ]+|すげ[ーえぇ]+|いいね[ーえぇ]?|いいじゃん|いいな[ーあぁ]?|"
     r"おお+|おー|ああ+|あー|あっ|あ|"
     r"いや[ーあぁ]?|そう|りょうかい|了解|さようですか|左様ですか)"
 )
-_USER_BACKCHANNEL_FULL_RE = re.compile(rf"^(?:{_USER_BC_UNIT})+$")
+_USER_REACTION_UNIT = (
+    r"(?:最高|さいこう|やば[いっ]?|ヤバ[いっ]?|"
+    r"おもしろ[いっ]?|面白[いっ]?|めっちゃいい)"
+)
+_USER_BC_UNIT = rf"(?:{_USER_CONTINUER_UNIT}|{_USER_REACTION_UNIT})"
+_USER_BACKCHANNEL_FULL_RE = re.compile(rf"^(?:{_USER_CONTINUER_UNIT})+$")
+_USER_REACTION_BACKCHANNEL_FULL_RE = re.compile(
+    rf"^(?:{_USER_BC_UNIT})*(?:{_USER_REACTION_UNIT})(?:{_USER_BC_UNIT})*$"
+)
 _USER_BC_PARTIAL_TAIL = (
     r"(?:そう|そうで|そうです|そうなん|そうなんです|そっ|たしか|確|なるほ|わか|わかり|"
-    r"ほん|ほんと|本当|まじ|マジ|すご|いい|いや|りょう|りょうか|了|さよ|左|左様|"
+    r"ほん|ほんと|本当|まじ|マジ|すご|すげ|いい|やば|ヤバ|おも|おもし|面白|最高|さいこ|"
+    r"いや|りょう|りょうか|了|さよ|左|左様|"
     r"へぇ|へえ|へ|ふ|ふー|ふむ|う|うん|うー|ん|あ|あー|ああ|お|おー|おお|え|えー|ええ|は|はい)"
 )
 _USER_BACKCHANNEL_PREFIX_FULL_RE = re.compile(rf"^(?:{_USER_BC_UNIT})*(?:{_USER_BC_PARTIAL_TAIL})$")
@@ -101,6 +110,7 @@ def has_explicit_barge_in_cue(text: str) -> bool:
 
 
 def is_pure_user_backchannel(text: str) -> bool:
+    """Quiet continuer backchannels (e.g. 'うん', 'はい', 'なるほど') that should CONTINUE without interrupting."""
     if has_explicit_barge_in_cue(text):
         return False
     norm = _normalize_jp_backchannel_surface(text)
@@ -109,13 +119,23 @@ def is_pure_user_backchannel(text: str) -> bool:
     return bool(_USER_BACKCHANNEL_FULL_RE.match(norm))
 
 
+def is_user_reaction_backchannel(text: str) -> bool:
+    """Expressive user reactions (e.g. 'マジで？', 'すごい！', 'いいね！', 'たしかに！') that merit an in-flight STEER acknowledgement."""
+    if has_explicit_barge_in_cue(text):
+        return False
+    norm = _normalize_jp_backchannel_surface(text)
+    if not norm:
+        return False
+    return bool(_USER_REACTION_BACKCHANNEL_FULL_RE.match(norm))
+
+
 def is_user_backchannel_prefix(text: str) -> bool:
     if has_explicit_barge_in_cue(text):
         return False
     norm = _normalize_jp_backchannel_surface(text)
     if not norm:
         return True
-    if _USER_BACKCHANNEL_FULL_RE.match(norm):
+    if _USER_BACKCHANNEL_FULL_RE.match(norm) or _USER_REACTION_BACKCHANNEL_FULL_RE.match(norm):
         return True
     return bool(_USER_BACKCHANNEL_PREFIX_FULL_RE.match(norm))
 

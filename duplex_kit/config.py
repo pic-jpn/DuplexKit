@@ -66,7 +66,7 @@ class LLMConfig:
     llama_dir: str = ""
     rocm_bin: str = ""
     profile: str = "auto"
-    n_ctx: int = 6144
+    n_ctx: int = 12288
     n_gpu_layers: int = -1
     temperature: float = 0.4
     max_new_tokens: int = 640
@@ -160,6 +160,7 @@ class AudioConfig:
     frame_rate: float = 12.5
     crossfade_ms: float = 10.0
     enable_prosody: bool = True
+    enable_vap: bool = True
 
     @property
     def samples_per_frame(self) -> int:
@@ -174,7 +175,7 @@ class AudioConfig:
 class DuplexTuningConfig:
     vad_rms_threshold: float = 0.007
     barge_in_rms_threshold: float = 0.014
-    barge_in_provisional_duck_gain: float = 0.82
+    barge_in_provisional_duck_gain: float = 0.55
     backchannel_gain: float = 0.72
     backchannel_max_duration_sec: float = 1.65
     backchannel_soft_duck_gain: float = 0.74
@@ -184,6 +185,7 @@ class DuplexTuningConfig:
     clause_batch_chars: int = 26
     tts_max_clause_chars: int = 28
 
+    turn_eagerness: str = "medium"  # "low" | "medium" | "high" | "auto"
     chunk_frames: int = 3
     speak_prob_threshold: float = 0.75
     speak_prob_paused_threshold: float = 0.52
@@ -192,7 +194,7 @@ class DuplexTuningConfig:
     bc_cooldown_frames: int = 25
     bc_delta_abs_min: float = -3.8
     bc_delta_spike_min: float = 1.6
-    overlap_start_voiced_frames: int = 3
+    overlap_start_voiced_frames: int = 2
     overlap_int_threshold: float = 0.20
     overlap_max_hold_frames: int = 5
     overlap_yield_voiced_frames: int = 6
@@ -498,6 +500,14 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "description": "Minimum mic energy to detect user interruption while AI is speaking.",
     },
     {
+        "key": "duplex.turn_eagerness",
+        "section": "Duplex & Turn-Taking",
+        "label": "Turn-Taking Eagerness",
+        "type": "select",
+        "options": ["low", "medium", "high"],
+        "description": "OpenAI Realtime compatible turn-taking eagerness: 'low' waits patiently for long monologues, 'medium' is balanced, 'high' responds snappier.",
+    },
+    {
         "key": "duplex.speak_prob_threshold",
         "section": "Duplex & Turn-Taking",
         "label": "Speak Probability Threshold",
@@ -584,6 +594,13 @@ def apply_runtime_config_updates(cfg: DuplexKitConfig, updates: Dict[str, Any]) 
         typ = spec["type"]
         if typ == "boolean":
             val: Any = bool(raw_val)
+        elif typ == "select":
+            val = str(raw_val).strip().lower()
+            if val == "auto":
+                val = "medium"
+            opts = spec.get("options") or []
+            if opts and val not in opts:
+                raise ValueError(f"Invalid value {val!r} for {key}; expected one of {opts}")
         elif typ == "integer":
             val = int(round(float(raw_val)))
             if "min" in spec:
