@@ -19,15 +19,20 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
     this.inFramePos = 0;
 
     // Output (24kHz -> context sampleRate) ring buffer
-    this.outRingSize = Math.ceil(sampleRate * 2.0); // 2.0s capacity
+    this.outRingSize = Math.ceil(sampleRate * 2.5); // 2.5s capacity
     this.outRing = new Float32Array(this.outRingSize);
     this.outReadPos = 0;
     this.outWritePos = 0;
     this.outAvailable = 0;
-    this.maxBufferedSamples = Math.ceil(sampleRate * 1.2); // avoid premature drops during long replies
-    this.prebufferSamples = Math.ceil(sampleRate * 0.048); // 48ms anti-jitter cushion to prevent underrun clicks
+    this.maxBufferedSamples = Math.ceil(sampleRate * 1.6); // avoid premature drops during long replies
+    this.prebufferSamples = Math.ceil(sampleRate * 0.120); // 120ms (1.5x 80ms frame) anti-jitter cushion
     this.isDraining = false;
     this.outPrevSample = 0;
+    this.outPhase = 0;
+    this.outLastPlayed = 0;
+    this.resumeFadeSamples = Math.max(1, Math.ceil(sampleRate * 0.005)); // 5ms fade-in/fade-out on boundary
+    this.resumeFadePos = this.resumeFadeSamples;
+    this.underrunCount = 0;
 
     this.outMeterAcc = 0;
     this.outMeterCount = 0;
@@ -51,6 +56,8 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
         this.outWritePos = (this.outReadPos + fadeLen) % this.outRingSize;
         this.outAvailable = fadeLen;
         this.isDraining = fadeLen > 0;
+        this.outPhase = 0;
+        this.outPrevSample = 0;
       }
     };
   }
@@ -59,23 +66,44 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
     const srcLen = samples24k.length;
     if (srcLen === 0) return;
 
-    const ratio = this.targetSampleRate / sampleRate; // 24000 / 48000 = 0.5
-    const dstLen = Math.max(1, Math.round(srcLen / ratio));
+    const ratio = this.targetSampleRate / sampleRate; // e.g. 24000 / 48000 = 0.5, 24000 / 44100 = 0.5442...
+    const estDstLen = Math.ceil((srcLen - this.outPhase) / ratio) + 1;
 
     // Drop oldest if buffer exceeds max latency cap
-    if (this.outAvailable + dstLen > this.maxBufferedSamples) {
-      const overflow = this.outAvailable + dstLen - this.maxBufferedSamples;
+    if (this.outAvailable + estDstLen > this.maxBufferedSamples) {
+      const overflow = this.outAvailable + estDstLen - this.maxBufferedSamples;
       const drop = Math.min(overflow, this.outAvailable);
       this.outReadPos = (this.outReadPos + drop) % this.outRingSize;
       this.outAvailable -= drop;
     }
 
-    for (let i = 0; i < dstLen; i++) {
-      const srcIdx = i * ratio - 1.0 + ratio;
+    // Fast exact 1:1 copy when AudioContext runs natively at targetSampleRate (24kHz)
+    if (Math.abs(ratio - 1.0) < 1e-6) {
+      if (this.outAvailable + srcLen > this.maxBufferedSamples) {
+        const overflow = this.outAvailable + srcLen - this.maxBufferedSamples;
+        const drop = Math.min(overflow, this.outAvailable);
+        this.outReadPos = (this.outReadPos + drop) % this.outRingSize;
+        this.outAvailable -= drop;
+      }
+      for (let i = 0; i < srcLen; i++) {
+        if (this.outAvailable < this.outRingSize) {
+          this.outRing[this.outWritePos] = samples24k[i];
+          this.outWritePos = (this.outWritePos + 1) % this.outRingSize;
+          this.outAvailable++;
+        }
+      }
+      this.outPrevSample = samples24k[srcLen - 1];
+      return;
+    }
+
+    // Continuous-phase linear resampler across 80ms chunk boundaries (no 1-sample hold at seams)
+    let phase = this.outPhase;
+    while (phase < srcLen) {
+      const srcIdx = phase - 1.0;
       const i0 = Math.floor(srcIdx);
       const frac = srcIdx - i0;
-      const s0 = i0 < 0 ? this.outPrevSample : samples24k[Math.min(i0, srcLen - 1)];
-      const s1 = i0 + 1 < 0 ? this.outPrevSample : samples24k[Math.min(i0 + 1, srcLen - 1)];
+      const s0 = i0 < 0 ? this.outPrevSample : samples24k[i0];
+      const s1 = samples24k[Math.min(i0 + 1, srcLen - 1)];
       const val = s0 + (s1 - s0) * frac;
 
       if (this.outAvailable < this.outRingSize) {
@@ -83,7 +111,9 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
         this.outWritePos = (this.outWritePos + 1) % this.outRingSize;
         this.outAvailable++;
       }
+      phase += ratio;
     }
+    this.outPhase = phase - srcLen;
     this.outPrevSample = samples24k[srcLen - 1];
   }
 
@@ -134,15 +164,31 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
         let sample = 0.0;
         if (!this.isDraining && this.outAvailable >= this.prebufferSamples) {
           this.isDraining = true;
+          this.resumeFadePos = 0;
         }
         if (this.isDraining && this.outAvailable > 0) {
           sample = this.outRing[this.outReadPos] * gain;
+          if (this.resumeFadePos < this.resumeFadeSamples) {
+            sample *= this.resumeFadePos / this.resumeFadeSamples;
+            this.resumeFadePos++;
+          } else if (this.outAvailable <= this.resumeFadeSamples) {
+            // Smooth fade-out right before buffer underrun to avoid hard-cut clicks
+            sample *= (this.outAvailable - 1) / this.resumeFadeSamples;
+          }
           this.outReadPos = (this.outReadPos + 1) % this.outRingSize;
           this.outAvailable--;
           if (this.outAvailable === 0) {
             this.isDraining = false;
+            this.outPhase = 0;
+            this.outPrevSample = 0;
+            this.underrunCount++;
+            this.port.postMessage({ type: "underrun", count: this.underrunCount });
           }
+        } else if (Math.abs(this.outLastPlayed) > 1e-5) {
+          // Exponential decay tail if playback paused mid-waveform
+          sample = this.outLastPlayed * 0.92;
         }
+        this.outLastPlayed = sample;
         outCh0[i] = sample;
         this.outMeterAcc += sample * sample;
         this.outMeterCount++;

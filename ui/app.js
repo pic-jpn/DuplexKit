@@ -711,11 +711,16 @@
         },
       });
 
-      audioCtx = new AudioContext();
-      await audioCtx.audioWorklet.addModule("./audio-processor.js");
-
       const spf = (serverInfo && serverInfo.samples_per_frame) || 1920;
       const sr = (serverInfo && serverInfo.sample_rate) || 24000;
+      try {
+        audioCtx = new AudioContext({ sampleRate: sr });
+      } catch (_) {
+        audioCtx = new AudioContext();
+      }
+      await audioCtx.audioWorklet.addModule(`./audio-processor.js?v=${Date.now()}`);
+      logEvent(`AudioContext sr=${audioCtx.sampleRate}Hz (target=${sr}Hz)`);
+
       workletNode = new AudioWorkletNode(audioCtx, "full-duplex-processor", {
         numberOfInputs: 1,
         numberOfOutputs: 1,
@@ -762,7 +767,12 @@
 
       workletNode.port.onmessage = (ev) => {
         const d = ev.data;
-        if (!d || d.type !== "pcm_in") return;
+        if (!d) return;
+        if (d.type === "underrun") {
+          logEvent(`Audio underrun #${d.count} (sr=${audioCtx ? audioCtx.sampleRate : 0}Hz)`);
+          return;
+        }
+        if (d.type !== "pcm_in") return;
         const micRms = d.micRms || 0;
         const outRms = d.outRms || 0;
         micRmsText.textContent = micRms.toFixed(3);

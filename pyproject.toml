@@ -12,6 +12,8 @@ requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9.0",
     "numpy>=1.26.0",
+    "pymecari>=0.1.0",
+    "pyopenjtalk-plus>=0.4.1",
     "torch>=2.2.0",
 ]
 

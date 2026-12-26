@@ -26,6 +26,7 @@ param(
     [string]$VoiceName = "sample_voice",
     [string]$AsrModel = "",
     [string]$AsrLanguage = "ja",
+    [switch]$AsrOnly = $false,
     [string]$SpeechDir = "$env:LOCALAPPDATA\DuplexKit\speech-cpp"
 )
 
@@ -105,24 +106,31 @@ function Start-SpeechServer {
         Stop-SpeechServer
     }
 
-    $voiceFile = Ensure-VoiceEncoded -wavPath $RefWav -name $VoiceName
-    $argsList = @(
-        "serve", $Model
-    )
+    $argsList = @("serve")
+    if (-not $AsrOnly) {
+        $voiceFile = Ensure-VoiceEncoded -wavPath $RefWav -name $VoiceName
+        $argsList += @($Model)
+    }
     if (-not [string]::IsNullOrWhiteSpace($AsrModel)) {
         $argsList += @($AsrModel, "--language", $AsrLanguage)
     }
     $argsList += @(
         "--host", "127.0.0.1",
-        "--port", "$Port",
-        "--add-voice", "${VoiceName}=${voiceFile}"
+        "--port", "$Port"
     )
-    if (-not [string]::IsNullOrWhiteSpace($CodecDecoder)) {
-        $argsList += @("--codec-decoder", $CodecDecoder)
+    if (-not $AsrOnly) {
+        $argsList += @("--add-voice", "${VoiceName}=${voiceFile}")
+        if (-not [string]::IsNullOrWhiteSpace($CodecDecoder)) {
+            $argsList += @("--codec-decoder", $CodecDecoder)
+        }
     }
 
     $asrDesc = if ([string]::IsNullOrWhiteSpace($AsrModel)) { "none" } else { $AsrModel }
-    Write-Host "Starting Windows Vulkan speech.cpp ($Model, decoder=$CodecDecoder, asr=$asrDesc) on $BaseUrl ..." -ForegroundColor Cyan
+    if ($AsrOnly) {
+        Write-Host "Starting Windows Vulkan speech.cpp (ASR-only: $asrDesc) on $BaseUrl ..." -ForegroundColor Cyan
+    } else {
+        Write-Host "Starting Windows Vulkan speech.cpp ($Model, decoder=$CodecDecoder, asr=$asrDesc) on $BaseUrl ..." -ForegroundColor Cyan
+    }
     $proc = Start-Process -FilePath $Exe -ArgumentList $argsList -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $LogOut -RedirectStandardError $LogErr
 
@@ -143,21 +151,24 @@ function Start-SpeechServer {
         throw "Timed out waiting for speech.cpp server on $BaseUrl"
     }
 
-    # Warmup 1 short utterance so Vulkan pipelines are ready before Turn 1
-    try {
-        $warmBody = [System.Text.Encoding]::UTF8.GetBytes((@{
-            input = "こんにちは、"
-            voice = $VoiceName
-            response_format = "wav"
-            seed = 42
-        } | ConvertTo-Json -Compress))
-        $null = Invoke-WebRequest -Uri "$BaseUrl/v1/audio/speech" -Method Post -Body $warmBody `
-            -ContentType "application/json; charset=utf-8" -UseBasicParsing -TimeoutSec 20
-    } catch {
-        Write-Warning "Warmup synthesis warning: $_"
+    if (-not $AsrOnly) {
+        # Warmup 1 short utterance so Vulkan pipelines are ready before Turn 1
+        try {
+            $warmBody = [System.Text.Encoding]::UTF8.GetBytes((@{
+                input = "こんにちは、"
+                voice = $VoiceName
+                response_format = "wav"
+                seed = 42
+            } | ConvertTo-Json -Compress))
+            $null = Invoke-WebRequest -Uri "$BaseUrl/v1/audio/speech" -Method Post -Body $warmBody `
+                -ContentType "application/json; charset=utf-8" -UseBasicParsing -TimeoutSec 20
+        } catch {
+            Write-Warning "Warmup synthesis warning: $_"
+        }
+        Write-Host "[OK] speech.cpp Server READY and WARMED UP at $BaseUrl (model=$Model, decoder=$CodecDecoder, asr=$asrDesc, voice=$VoiceName)" -ForegroundColor Green
+    } else {
+        Write-Host "[OK] speech.cpp Server READY (ASR-only: $asrDesc) at $BaseUrl" -ForegroundColor Green
     }
-
-    Write-Host "[OK] speech.cpp Server READY and WARMED UP at $BaseUrl (model=$Model, decoder=$CodecDecoder, asr=$asrDesc, voice=$VoiceName)" -ForegroundColor Green
 }
 
 switch ($Action) {

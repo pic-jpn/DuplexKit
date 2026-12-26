@@ -327,20 +327,44 @@ class BaseDuplexEngine:
             yield flushed
 
     @staticmethod
-    def _split_long_clause_for_tts(text: str, max_chars: int = 65) -> List[str]:
+    def _split_long_clause_for_tts(text: str, max_chars: int = 110) -> List[str]:
+        def _char_class(ch: str) -> str:
+            code = ord(ch)
+            if 0x4E00 <= code <= 0x9FFF or ch == "々":
+                return "kanji"
+            if 0x30A0 <= code <= 0x30FF or ch == "ー":
+                return "kata"
+            if 0x3040 <= code <= 0x309F:
+                return "hira"
+            if ch.isascii() and ch.isalnum():
+                return "ascii"
+            return "other"
+
         s = (text or "").strip()
         if len(s) <= max_chars:
             return [s] if s else []
         out: List[str] = []
         while len(s) > max_chars:
             cut = -1
-            for idx in range(min(max_chars, len(s) - 4), 10, -1):
-                if s[idx - 1] in ("、", "，", "。", "！", "？"):
+            hi = min(max_chars, len(s) - 4)
+            # 1. Prefer natural punctuation
+            for idx in range(hi, 10, -1):
+                if s[idx - 1] in ("、", "，", "。", "！", "？", "!", "?"):
                     cut = idx
                     break
+            # 2. Prefer particle followed by kanji/katakana/alnum (true bunsetsu boundary)
             if cut == -1:
-                for idx in range(min(max_chars, len(s) - 4), 12, -1):
+                for idx in range(hi, 12, -1):
                     if s[idx - 1] in ("て", "で", "が", "は", "を", "に", "と", "も", "ね", "よ"):
+                        if _char_class(s[idx]) in ("kanji", "kata", "ascii"):
+                            cut = idx
+                            break
+            # 3. Avoid cutting inside a contiguous kanji/katakana/alnum word
+            if cut == -1:
+                for idx in range(hi, 12, -1):
+                    c_prev = _char_class(s[idx - 1])
+                    c_next = _char_class(s[idx])
+                    if c_prev != c_next or c_prev == "other":
                         cut = idx
                         break
             if cut == -1:
