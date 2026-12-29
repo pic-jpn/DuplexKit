@@ -565,7 +565,15 @@ class DuplexAPIServer:
                 )
 
             # 3. AI Audio & Transcript deltas -> standard Realtime `response.audio.delta`
-            ai_active = (not step_res.is_muted) or bool(step_res.text_piece) or step_res.barge_in_triggered
+            # Keep streaming inter-clause pause silence frames while the turn is active so the
+            # browser AudioWorklet ring buffer does not underrun and click at clause boundaries.
+            in_active_turn_pause = was_ai_speaking and session.vocal_buffer.is_speaking_turn
+            ai_active = (
+                (not step_res.is_muted)
+                or bool(step_res.text_piece)
+                or step_res.barge_in_triggered
+                or in_active_turn_pause
+            )
             if ai_active:
                 if active_response_id is None and not step_res.is_backchannel_frame:
                     active_response_id = _new_id("resp")

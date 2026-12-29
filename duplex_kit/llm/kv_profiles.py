@@ -26,7 +26,7 @@ class KVCalibrationConfig:
     speak_prob_paused_threshold: float = 0.52
     bc_delta_abs_min: float = -3.8
     bc_delta_spike_min: float = 1.6
-    overlap_int_threshold: float = 0.20
+    overlap_int_threshold: float = 0.60
     mic_target_rms: float = 0.075  # ~ -22.5 dB
     mic_max_gain: float = 6.0
     recommended_step_ms: int = 240
@@ -225,7 +225,7 @@ def _make_gemma4_profile() -> ModelKVProfile:
             speak_prob_paused_threshold=0.52,
             bc_delta_abs_min=-3.8,
             bc_delta_spike_min=1.6,
-            overlap_int_threshold=0.20,
+            overlap_int_threshold=0.60,
             mic_target_rms=0.075,
             mic_max_gain=6.0,
             recommended_step_ms=240,
@@ -427,6 +427,9 @@ class ThoughtStreamFilter:
                     if self._quote_depth > 0:
                         self._quote_depth -= 1
                         kept.append(ch)
+                    elif not self.emitted_any and not self.buf.strip() and not any(c.strip() for c in kept):
+                        # Ignore stray leading closing quote before any response text is emitted
+                        continue
                     else:
                         if kept:
                             self.buf += "".join(kept)
@@ -459,8 +462,6 @@ class ThoughtStreamFilter:
                     out = self._flush_buf(final=True) if before else ""
                     return out, True
                 self.in_thought = True
-        if not self.emitted_any and "を選択する" in self.buf:
-            self.in_thought = True
 
         if self.in_thought:
             for close_m in self.profile.thought_close_markers:

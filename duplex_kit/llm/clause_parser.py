@@ -284,36 +284,14 @@ class ClauseStreamParser:
         self.buffer = stripped[m.end() :]
         return sec
 
-    @staticmethod
-    def _infer_content_style_name(text: str, user_tension: str = "mid") -> str:
-        t = text or ""
-        if any(k in t for k in ("申し訳", "ごめん", "すみません", "失礼")):
-            return "apologetic"
-        if any(k in t for k in ("大丈夫", "びっくり", "驚", "えっ", "うわっ")):
-            return "surprised"
-        if any(k in t for k in ("おめでとう", "すごい", "やった", "最高", "嬉しい", "わあ", "よかったね", "良かったね", "素敵")):
-            return "excited"
-        if any(k in t for k in ("大変だった", "つらい", "辛い", "無理しない", "落ち込", "お疲れ", "しんどい", "心配", "そっか")):
-            return "empathetic"
-        if any(k in t for k in ("ゆっくり", "安心", "落ち着", "リラックス", "優しい")):
-            return "gentle"
-        if "！" in t or "!" in t:
-            return "excited" if user_tension == "high" else "cheerful"
-        if user_tension == "low":
-            return "gentle"
-        return "natural"
-
     def _resolve_clause_style(
         self,
         cleaned_text: str,
         pause_override: Optional[float] = None,
         explicit_pause: bool = False,
     ) -> SpeechStyleDirective:
+        del cleaned_text
         base = self.current_style
-        if not self._explicit_style_set and base.style == "natural":
-            inferred = self._infer_content_style_name(cleaned_text, user_tension=base.user_tension)
-            if inferred != "natural":
-                base = SpeechStyleDirective.from_name(inferred, user_tension=base.user_tension)
         if pause_override is None and not explicit_pause:
             return base
         return SpeechStyleDirective(
@@ -365,8 +343,6 @@ class ClauseStreamParser:
 
             if self.emitted_clause_count == 0:
                 min_comma_len = self.first_clause_min_comma_len
-            elif self.emitted_clause_count == 1 and self.second_clause_min_comma_len < 999:
-                min_comma_len = min(10, self.second_clause_min_comma_len)
             else:
                 min_comma_len = self.second_clause_min_comma_len
 

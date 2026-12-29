@@ -179,11 +179,11 @@ class DuplexTuningConfig:
     backchannel_gain: float = 0.72
     backchannel_max_duration_sec: float = 1.65
     backchannel_soft_duck_gain: float = 0.74
-    first_clause_min_comma_len: int = 6
-    second_clause_min_comma_len: int = 18
+    first_clause_min_comma_len: int = 12
+    second_clause_min_comma_len: int = 22
     comma_pause_after_sec: float = 0.06
-    clause_batch_chars: int = 26
-    tts_max_clause_chars: int = 28
+    clause_batch_chars: int = 80
+    tts_max_clause_chars: int = 110
 
     turn_eagerness: str = "medium"  # "low" | "medium" | "high" | "auto"
     chunk_frames: int = 3

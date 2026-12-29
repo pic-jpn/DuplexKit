@@ -27,6 +27,15 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
 $speechMgr = Join-Path $scriptDir "manage_speech_cpp.ps1"
+$qwenTtsMgr = Join-Path $scriptDir "manage_qwentts.ps1"
+$cfgPathToCheck = if (-not [string]::IsNullOrWhiteSpace($Config)) { $Config } else { Join-Path $rootDir "config.toml" }
+$useQwenTts = $false
+if ((Test-Path $cfgPathToCheck) -and (Test-Path $qwenTtsMgr)) {
+    $cfgRaw = Get-Content -Path $cfgPathToCheck -Raw -ErrorAction SilentlyContinue
+    if ($cfgRaw -match "127\.0\.0\.1:7861" -or $cfgRaw -match "qwen-talker") {
+        $useQwenTts = $true
+    }
+}
 
 $winVenvDir = Join-Path $env:LOCALAPPDATA "DuplexKit\.venv-web"
 $winVenvPy = Join-Path $winVenvDir "Scripts\python.exe"
@@ -44,7 +53,7 @@ function Resolve-Python {
         if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $winVenvDir" }
     }
     & $winVenvPy -m pip install --upgrade pip
-    & $winVenvPy -m pip install aiohttp numpy
+    & $winVenvPy -m pip install aiohttp numpy pymecari pyopenjtalk-plus
     & $winVenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu
     return $winVenvPy
 }
@@ -54,14 +63,19 @@ $env:PYTHONPATH = $rootDir
 $env:KMP_DUPLICATE_LIB_OK = "TRUE"
 
 if (-not $Mock) {
-    Write-Host "=== [1/3] Starting speech.cpp ASR+TTS Server (:$SpeechPort) ===" -ForegroundColor Cyan
+    Write-Host "=== [1/3] Starting speech.cpp ASR Server (:$SpeechPort) ===" -ForegroundColor Cyan
     $speechArgs = @{
         Action   = "start"
         Port     = $SpeechPort
         AsrModel = $AsrModel
     }
+    if ($useQwenTts) { $speechArgs["AsrOnly"] = $true }
     if (-not [string]::IsNullOrWhiteSpace($RefWav)) { $speechArgs["RefWav"] = $RefWav }
     & $speechMgr @speechArgs
+    if ($useQwenTts) {
+        Write-Host "=== [1b/3] Starting qwentts.cpp Streaming TTS Server (:7861) ===" -ForegroundColor Cyan
+        & $qwenTtsMgr -Action start -Port 7861
+    }
 }
 
 $uiProc = $null
@@ -136,5 +150,9 @@ try {
     if (-not $Mock -and -not $KeepServicesRunning) {
         Write-Host "=== Stopping speech.cpp server ===" -ForegroundColor Cyan
         & $speechMgr -Action stop -Port $SpeechPort
+        if ($useQwenTts) {
+            Write-Host "=== Stopping qwentts.cpp server ===" -ForegroundColor Cyan
+            & $qwenTtsMgr -Action stop -Port 7861
+        }
     }
 }

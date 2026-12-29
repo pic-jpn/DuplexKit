@@ -1,10 +1,8 @@
-"""Audio normalization, resampling, and lightweight Japanese utterance boundary heuristics."""
+"""Audio normalization and resampling utilities."""
 
 from __future__ import annotations
 
 import io
-from pathlib import Path
-import re
 from typing import Optional, Tuple, Union
 import wave
 
@@ -136,64 +134,3 @@ def resample_24k_to_16k_antialias(wav: torch.Tensor) -> torch.Tensor:
     filtered = F.conv1d(padded, kernel).view(-1)
     n_out = max(1, int(round(float(filtered.numel()) * 16000.0 / 24000.0)))
     return F.interpolate(filtered.view(1, 1, -1), size=n_out, mode="linear", align_corners=False).view(-1)
-
-
-_SENTENCE_END_PUNCT = set("。！？!?")
-_INCOMPLETE_TAILS = (
-    "、", "，", "けど", "けれど", "けれども", "のに", "から", "ので", "ながら",
-    "たり", "し", "て", "で", "を", "に", "は", "が", "も", "の", "と", "んで", "って",
-    "てさ", "でさ", "けどさ", "からさ", "んでさ", "あのね", "あのさ", "実はね", "実はさ",
-    "今日ね", "今日さ", "昨日さ", "最近さ", "なんかさ",
-)
-_HESITATION_FILLER_RE = re.compile(
-    r"^(?:えー*っ*と*|ええ+っ*と*|えっ+と*|あのー*|あー+|うー+ん*|んー+|そのー*|まー+)[。、…ー〜！!？?]*$"
-)
-_REQUEST_TE_EXCLUDE_RE = re.compile(
-    r"(教えて|調べて|おすすめして|お願いして|見せて|聞いて|やって|話して|作って|考えて|アドバイスして|手伝って|確認して|説明して)$"
-)
-_COMPLETE_ENDINGS_RE = re.compile(
-    r"(ですか|ますか|でしょうか|だろうか|くれる|くれます|くれない|"
-    r"もらえる|もらえます|教えて|調べて|おすすめして|お願い|ほしい|たいです|"
-    r"ます|です|ました|でした|ですよ|ますよ|ですね|ますね|だね|だよ|よね|"
-    r"んだ|んだよ|んだね|んだよね|たよ|たね|かな|かしら|"
-    r"ありがとう|ありがとうございます)$"
-)
-_STANDALONE_GREETING_RE = re.compile(
-    r"^(?:こんにちは|こんばんは|おはよう|おはようございます|もしもし|すみません|あのすみません|"
-    r"ねえ聞いて(?:よ)?|ねぇ聞いて(?:よ)?|ちょっと聞いて|あのね|あのさ)[。、，！!？?…ー〜]*$"
-)
-
-
-def is_hesitation_filler_text(text: str) -> bool:
-    clean = re.sub(r"\s+", "", text or "")
-    return bool(clean and _HESITATION_FILLER_RE.match(clean))
-
-
-def is_continuation_utterance_text(text: str) -> bool:
-    clean = re.sub(r"\s+", "", text or "")
-    if not clean:
-        return False
-    if _HESITATION_FILLER_RE.match(clean):
-        return True
-    if clean.endswith(("、", "，", "…")):
-        return True
-    stripped = clean.rstrip("。、，…ー〜")
-    if not stripped:
-        return False
-    if _REQUEST_TE_EXCLUDE_RE.search(stripped):
-        return False
-    return stripped.endswith(_INCOMPLETE_TAILS)
-
-
-def is_complete_utterance_text(text: str) -> bool:
-    clean = re.sub(r"\s+", "", text or "")
-    if len(clean) < 11:
-        return False
-    if _STANDALONE_GREETING_RE.match(clean):
-        return False
-    if is_continuation_utterance_text(clean):
-        return False
-    if clean[-1] in _SENTENCE_END_PUNCT:
-        return True
-    stripped = clean.rstrip("。、，！!？?…ー〜")
-    return bool(_COMPLETE_ENDINGS_RE.search(stripped))
