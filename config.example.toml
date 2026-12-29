@@ -119,6 +119,7 @@ overlap_max_hold_frames = 5
 overlap_yield_voiced_frames = 6
 mic_target_rms = 0.075
 mic_max_gain = 1.8
+lookahead_throttle_sec = 1.4
 
 [prompts]
 foreground_system = "prompts/foreground_system.txt"

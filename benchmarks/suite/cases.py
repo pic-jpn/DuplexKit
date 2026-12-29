@@ -279,6 +279,54 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
         expect_barge_in="continue_or_steer",
         max_premature_cut_ins=None,
     ),
+    CaseSpec(
+        case_id="B5",
+        category="B",
+        title="3案提示中の選択リアクション＋リプラン合流",
+        description="AIが案1を紹介し終えて案2に入りかけた頃に「案1がいいね」と反応した際、残り案を省いて案1の詳細説明へシームレス合流できるか",
+        steps=(
+            TurnStep(
+                trigger="after_idle",
+                delay_sec=0.4,
+                segments=(UtteranceSegment("週末の日帰り旅行でおすすめを3案、案1から順番に紹介してください。"),),
+                response_timeout_sec=18.0,
+                label="prompt_three_options",
+            ),
+            TurnStep(
+                trigger="during_ai_speech",
+                delay_sec=4.8,
+                segments=(UtteranceSegment("あ、案1がいいね！それ詳しく教えて。"),),
+                response_timeout_sec=14.0,
+                label="select_option_1",
+            ),
+        ),
+        expect_barge_in="steer_or_yield",
+        max_premature_cut_ins=None,
+    ),
+    CaseSpec(
+        case_id="B6",
+        category="B",
+        title="未再生内容へのフライング反応（まだ言っていない応答）",
+        description="AIがまだ案1を声に出していない直後に「案1がいいね」と反応した際、話したふりをせず『まだ言っていない』と自然に返せるか",
+        steps=(
+            TurnStep(
+                trigger="after_idle",
+                delay_sec=0.4,
+                segments=(UtteranceSegment("週末の日帰り旅行でおすすめを3案、案1から順番に紹介してください。"),),
+                response_timeout_sec=18.0,
+                label="prompt_three_options_early",
+            ),
+            TurnStep(
+                trigger="during_ai_speech",
+                delay_sec=1.0,
+                segments=(UtteranceSegment("あ、案1がいいね！"),),
+                response_timeout_sec=14.0,
+                label="premature_reaction_before_spoken",
+            ),
+        ),
+        expect_barge_in="steer_or_yield",
+        max_premature_cut_ins=None,
+    ),
     # =========================================================================
     # Category C: ユーザー発話中のAI相槌 (Backchannel timing & quality)
     # =========================================================================
@@ -510,25 +558,31 @@ def _synthesize_segment_f32(
         arr, sr = _read_wav_f32(wav_path)
         return _resample_to_24k(arr, sr)
 
-    payload = json.dumps(
-        {
-            "input": seg.text,
-            "voice": "none",
-            "voice_caption": seg.voice_caption,
-            "response_format": "wav",
-            "seed": seg.seed,
-            "speed": seg.speed,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        tts_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        raw = resp.read()
+    def _req_tts(voice_name: str) -> bytes:
+        payload = json.dumps(
+            {
+                "input": seg.text,
+                "voice": voice_name,
+                "voice_caption": seg.voice_caption,
+                "response_format": "wav",
+                "seed": seg.seed,
+                "speed": seg.speed,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            tts_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return resp.read()
+
+    try:
+        raw = _req_tts("none")
+    except Exception:
+        raw = _req_tts("ai_jp")
     arr, sr = _read_wav_f32(io.BytesIO(raw))
     wav24 = _resample_to_24k(arr, sr)
     # Trim leading/trailing near-silence so intentional pauses are exact

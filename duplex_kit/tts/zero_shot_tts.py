@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Deque, Iterator, Optional, Sequence, Tuple, Union
+from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -984,6 +984,7 @@ class StreamingVocalCordBuffer:
             self._provisional_duck_target: float = 1.0
             self._provisional_duck_current: float = 1.0
             self._next_clause_id: int = 1
+            self._clause_playback: Dict[int, Dict[str, Any]] = {}
             self._hold_active: bool = False
             self._hold_just_entered: bool = False
             self._hold_just_resumed: bool = False
@@ -998,6 +999,7 @@ class StreamingVocalCordBuffer:
             self._pending_stream_text = ""
             self.spoken_assistant_text = ""
             self.last_interrupted_text = None
+            self._clause_playback = {}
             self._provisional_duck_target = 1.0
             self._provisional_duck_current = 1.0
             self._hold_active = False
@@ -1022,6 +1024,39 @@ class StreamingVocalCordBuffer:
     def is_held(self) -> bool:
         with self._lock:
             return self._hold_active
+
+    def get_playback_status(self) -> Dict[str, Any]:
+        """
+        Return an exact snapshot of what has ACTUALLY been played through the speaker
+        vs. what was generated/enqueued but has NOT been played yet.
+        """
+        with self._lock:
+            played_clauses: List[str] = []
+            playing_clauses: List[str] = []
+            unplayed_clauses: List[str] = []
+            for cid in sorted(self._clause_playback.keys()):
+                rec = self._clause_playback[cid]
+                txt = str(rec.get("text", "")).strip()
+                if not txt:
+                    continue
+                played_f = int(rec.get("played_frames", 0))
+                total_f = max(1, int(rec.get("total_frames", 1)))
+                if played_f >= total_f:
+                    played_clauses.append(txt)
+                elif played_f > 0:
+                    playing_clauses.append(txt)
+                else:
+                    unplayed_clauses.append(txt)
+            queued_unplayed = "".join(
+                f.text_piece for f in self.frame_queue if (not f.is_backchannel and f.text_piece)
+            )
+            return {
+                "spoken_text": self.spoken_assistant_text,
+                "unplayed_text": queued_unplayed,
+                "played_clauses": played_clauses,
+                "playing_clauses": playing_clauses,
+                "unplayed_clauses": unplayed_clauses,
+            }
 
     def get_current_and_remaining_text(self) -> Tuple[str, str]:
         """
@@ -1371,6 +1406,11 @@ class StreamingVocalCordBuffer:
             if not is_backchannel:
                 clause_id = self._next_clause_id
                 self._next_clause_id += 1
+                self._clause_playback[clause_id] = {
+                    "text": clean_t,
+                    "total_frames": int(num_frames),
+                    "played_frames": 0,
+                }
             for i in range(num_frames):
                 self.frame_queue.append(
                     QueuedAudioFrame(
@@ -1407,6 +1447,8 @@ class StreamingVocalCordBuffer:
                 return self._silent_frame, "", True, False
 
             item = self.frame_queue.popleft()
+            if not item.is_backchannel and item.clause_id in self._clause_playback:
+                self._clause_playback[item.clause_id]["played_frames"] += 1
             if item.text_piece and not item.is_backchannel:
                 self.spoken_assistant_text += item.text_piece
             out_piece = "" if item.is_backchannel else item.text_piece

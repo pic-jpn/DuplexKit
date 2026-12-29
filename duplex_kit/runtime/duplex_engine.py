@@ -172,6 +172,7 @@ class InProcessKVBrainClient:
         prefill_text: str = "",
         prefill_is_complete: bool = False,
         steer_memo: str = "",
+        throttle_fn: Optional[Any] = None,
     ) -> Iterator[Dict[str, Any]]:
         return self.brain.turn_speak_stream(
             max_tokens=max_tokens,
@@ -180,6 +181,41 @@ class InProcessKVBrainClient:
             prefill_text=prefill_text,
             prefill_is_complete=prefill_is_complete,
             steer_memo=steer_memo,
+            throttle_fn=throttle_fn,
+        )
+
+    def turn_reaction_bridge(
+        self,
+        spoken_text: str,
+        user_reaction: str,
+        unplayed_text: str = "",
+        max_tokens: int = 26,
+        temperature: float = 0.35,
+    ) -> Dict[str, Any]:
+        return self.brain.turn_reaction_bridge(
+            spoken_text=spoken_text,
+            user_reaction=user_reaction,
+            unplayed_text=unplayed_text,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    def turn_plan_continue_stream(
+        self,
+        user_reaction: str,
+        bridge_text: str = "",
+        plan_directive: str = "",
+        max_tokens: int = 220,
+        temperature: float = 0.35,
+        throttle_fn: Optional[Any] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.brain.turn_plan_continue_stream(
+            user_reaction=user_reaction,
+            bridge_text=bridge_text,
+            plan_directive=plan_directive,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            throttle_fn=throttle_fn,
         )
 
     def turn_tool_result_stream(
@@ -323,6 +359,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 in_process_brain=kv_brain,
                 on_provisional=self._on_thinker_provisional,
                 on_committed=self._on_thinker_committed,
+                on_plan=self._on_thinker_plan,
             )
 
         # Load duplex tuning defaults from TOML config (refined by active model profile on reset)
@@ -344,6 +381,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.mic_target_rms = float(d.mic_target_rms)
         self.mic_max_gain = float(d.mic_max_gain)
         self.tts_max_clause_chars = max(16, int(d.tts_max_clause_chars))
+        self.lookahead_throttle_sec = max(0.0, float(getattr(d, "lookahead_throttle_sec", 1.4)))
         self.active_profile_name = "default"
         self.active_input_mode = "text_only"
         self.supports_vision = False
@@ -476,11 +514,36 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         sess = self._sb_active_session
         if sess is not None and not sess.closed:
             sess.pending_events.put({"type": "thought_board", "board": board.to_ui_dict()})
+        plan_log = f" plan={board.plan.replace(chr(10), ' / ')!r}" if board.has_active_plan else ""
         print(
             f"[SplitBrain] 🧠 PROVISIONAL rev={board.revision} ({board.gen_ms:.0f}ms) "
-            f"intent={board.intent!r} steer={board.steer!r}",
+            f"intent={board.intent!r} steer={board.steer!r}{plan_log}",
             flush=True,
         )
+
+    def _on_thinker_plan(self, board: ThoughtBoard) -> None:
+        sess = self._sb_active_session
+        if sess is not None and not sess.closed:
+            sess.pending_events.put({"type": "thought_board", "board": board.to_ui_dict()})
+        tag = "REPLAN" if board.board_mode == "replan" else "PLAN"
+        print(
+            f"[SplitBrain] 📋 {tag} rev={board.revision} ({board.gen_ms:.0f}ms) "
+            f"steer={board.steer!r} plan={board.plan.replace(chr(10), ' / ')!r}",
+            flush=True,
+        )
+
+    def _make_lookahead_throttle_fn(self, session: NativeAudioSessionContext, epoch: int):
+        """Throttle Talker generation to ~1-2 clauses ahead so rollback waste is minimal and Planner gets GPU slices."""
+        limit_sec = float(self.lookahead_throttle_sec)
+        if limit_sec <= 0.0:
+            return None
+
+        def _should_throttle() -> bool:
+            if session.closed or session.generation_epoch != epoch:
+                return False
+            return session.vocal_buffer.buffered_turn_seconds >= limit_sec
+
+        return _should_throttle
 
     def _on_thinker_committed(self, board: ThoughtBoard) -> None:
         sess = self._sb_active_session
@@ -1218,6 +1281,18 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             full_text_parts: List[str] = []
             ttft_ms = 0.0
 
+            # Asynchronous initial `[plan]` supplement: if no active plan was drafted during user speech,
+            # launch Planner in the background right as Talker starts speaking (zero TTFA impact).
+            if self.split_brain_enabled and self.thinker is not None and sb_turn_transcript:
+                _, cur_plan_b = self.thinker.get_active_plan_snapshot()
+                if cur_plan_b is None or not cur_plan_b.has_active_plan:
+                    self.thinker.submit_initial_plan(
+                        user_transcript=sb_turn_transcript,
+                        ai_spoken_so_far=prefill_text,
+                        acoustic_hint=sb_turn_acoustic,
+                    )
+
+            throttle_fn = self._make_lookahead_throttle_fn(session, epoch)
             raw_speak_stream = self.kv_client.turn_speak_stream(
                 max_tokens=int(self.config.max_new_tokens),
                 temperature=self.config.llm_temperature,
@@ -1225,6 +1300,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 prefill_text=prefill_text,
                 prefill_is_complete=prefill_is_complete,
                 steer_memo=steer_memo_now,
+                throttle_fn=throttle_fn,
             )
 
             def _event_iter() -> Iterator[LLMStreamEvent]:
@@ -1601,8 +1677,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         session.overlap_events = session.overlap_events[-64:]
 
                     if action == "CONTINUE":
-                        session.vocal_buffer.set_provisional_duck(False)
-                        session.vocal_buffer.set_hold(False)
+                        # Only restore full volume if user already finished or this is a brief backchannel (<480ms);
+                        # while user keeps speaking continuously over AI, stay softly ducked to avoid loud crosstalk.
+                        if user_finished or st.overlap_voiced_frames < 6:
+                            session.vocal_buffer.set_provisional_duck(False)
+                            session.vocal_buffer.set_hold(False)
+                        else:
+                            session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
                         st.overlap_hold_frames = 0
                         st.overlap_consec_steer = 0
                         st.overlap_consec_yield = 0
@@ -1624,8 +1705,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.overlap_final_probed = False
                             Thread(target=self.kv_client.overlap_end, daemon=True).start()
                     elif action == "HOLD":
-                        # 発話途中では AI 発話をぶつ切り停止せず、軽いダッキングで聞き終えるのを待つ
+                        # 非破壊で即座に一時停止（5msフェード）してユーザー発話との長い被りを防ぐ
                         session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
+                        session.vocal_buffer.set_hold(True)
                     elif action == "YIELD":
                         st.overlap_consec_yield += 1
                         if self.turn_policy.should_immediate_yield(
@@ -1636,13 +1718,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         ):
                             self._trigger_yield_and_handoff(session, st, reason=yield_reason)
                         else:
-                            # まだ発話途中の可能性があるため、軽くダッキングして次のチャンクまたは発話終了を待つ
+                            # 発話途中でも被りを最小化するため非破壊 HOLD で聞き終えるのを待つ
                             session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
+                            session.vocal_buffer.set_hold(True)
                     elif action == "STEER":
                         st.overlap_consec_steer += 1
                         # 言いかけ断片での誤 STEER を防ぐため、ユーザーが言い終えた (user_finished) 時点で確定する
                         if user_finished:
-                            was_held = session.vocal_buffer.is_held
+                            reaction_text = cur_asr
                             st.overlap_active = False
                             st.overlap_chunk_frames.clear()
                             st.overlap_pcm_history.clear()
@@ -1653,13 +1736,24 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.overlap_last_action = ""
                             st.overlap_final_probed = False
                             # speak_in_flight 中であっても元ストリームを世代交代で停止し、
-                            # 今の文節を自然に言い切った直後から STEER 応答を滑らかに繋ぐ
+                            # 未再生の残りをスパッと破棄して即座に Planner リプラン合流へ繋ぐ
                             session.generation_epoch += 1
                             steer_epoch = session.generation_epoch
                             st.speak_in_flight = True
-                            self._launch_kv_steer_stream(session, steer_epoch, drop_current_clause=was_held)
+                            if reaction_text and hasattr(self.kv_client, "turn_reaction_bridge"):
+                                Thread(target=self.kv_client.overlap_end, daemon=True).start()
+                                self._launch_kv_planner_reaction_merge(
+                                    session=session,
+                                    epoch=steer_epoch,
+                                    user_reaction=reaction_text,
+                                    drop_current_clause=True,
+                                )
+                            else:
+                                self._launch_kv_steer_stream(session, steer_epoch, drop_current_clause=True)
                         else:
+                            # 反応を聞き終える間、AIは非破壊 HOLD でスッと黙って発話被りを最小化する
                             session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
+                            session.vocal_buffer.set_hold(True)
             except Exception as exc:
                 print(f"[StreamingKV] overlap probe error: {exc}")
             finally:
@@ -1668,6 +1762,236 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
         th = Thread(target=_ov_worker, daemon=True)
         session.overlap_thread = th
+        th.start()
+
+    def _launch_kv_planner_reaction_merge(
+        self,
+        session: NativeAudioSessionContext,
+        epoch: int,
+        user_reaction: str,
+        drop_current_clause: bool = False,
+    ) -> None:
+        """
+        2-phase parallel reaction merge (Planner + Whiteboard [plan] + Talker):
+          1. Discard unplayed vocal queue (keeping current playing clause) and launch Planner
+             `submit_replan` asynchronously in parallel.
+          2. Phase 1 (Talker seq_id=0): Roll back unplayed KV via `seq_rm` and emit an immediate
+             1-clause acknowledgement/bridge ("案1ですね！" / "でしょ！しかもね、") to TTS.
+          3. While the bridge plays (~0.8-1.5s), Planner (seq_id=2) finishes rewriting `[plan]`.
+          4. Phase 2 (Talker seq_id=0): Inject the rewritten `[plan]` directive and seamlessly
+             stream the continuation from after `bridge_text` with lookahead throttling.
+        """
+
+        def _merge_worker() -> None:
+            t_start = time.perf_counter()
+            st_cur = self._get_kv_state(session)
+            user_tension_now = st_cur.last_user_tension or "mid"
+            default_style = SpeechStyleDirective.from_name("natural", user_tension=user_tension_now)
+
+            def _is_cancelled() -> bool:
+                with session.state_lock:
+                    return session.closed or session.generation_epoch != epoch
+
+            # 1. Inspect exact speaker-playback state BEFORE cutting unplayed queue
+            session.vocal_buffer.set_provisional_duck(False)
+            pb_status = session.vocal_buffer.get_playback_status()
+            if drop_current_clause or session.vocal_buffer.is_held:
+                _, committed_spoken = session.vocal_buffer.interrupt_barge_in()
+            else:
+                session.vocal_buffer.set_hold(False)
+                committed_spoken, _ = session.vocal_buffer.truncate_after_current_clause()
+            discarded_remaining = str(pb_status.get("unplayed_text") or "")
+            if not discarded_remaining:
+                planned = session.current_planned_assistant_text
+                if planned.startswith(committed_spoken):
+                    discarded_remaining = planned[len(committed_spoken) :]
+
+            print(
+                f"[StreamingKV] ⚡ REACTION MERGE user={user_reaction!r} "
+                f"played={committed_spoken!r} played_clauses={len(pb_status.get('played_clauses') or [])} "
+                f"unplayed={discarded_remaining[:60]!r}",
+                flush=True,
+            )
+            session.pending_events.put({"type": "user_reaction", "text": user_reaction})
+
+            # 2. Launch background Planner replan immediately in parallel
+            replan_done_ev: Optional[threading.Event] = None
+            replan_holder: Optional[List[Optional[ThoughtBoard]]] = None
+            if self.split_brain_enabled and self.thinker is not None:
+                _, replan_done_ev, replan_holder = self.thinker.submit_replan(
+                    user_reaction=user_reaction,
+                    ai_spoken=committed_spoken,
+                    ai_remaining=discarded_remaining,
+                )
+
+            bridge_text = ""
+            bridge_style = default_style
+            full_merged_parts: List[str] = []
+            try:
+                if _is_cancelled():
+                    return
+
+                # 3. Phase 1: Immediate rollback (`seq_rm`) + 1-clause reaction bridge on Talker (seq_id=0)
+                bres = self.kv_client.turn_reaction_bridge(
+                    spoken_text=committed_spoken,
+                    user_reaction=user_reaction,
+                    unplayed_text=discarded_remaining,
+                    max_tokens=26,
+                    temperature=self.config.llm_temperature,
+                )
+                if _is_cancelled():
+                    return
+                if bres.get("ok") and str(bres.get("text", "")).strip():
+                    bridge_text = self._strip_stage_directions(str(bres["text"]).strip())
+                    bridge_style = SpeechStyleDirective.from_name(
+                        str(bres.get("style", "natural") or "natural"),
+                        user_tension=user_tension_now,
+                    )
+                if bridge_text:
+                    with session.state_lock:
+                        if session.closed or session.generation_epoch != epoch:
+                            return
+                        session.current_planned_assistant_text = bridge_text
+                    full_merged_parts.append(bridge_text)
+                    b_tts_ms, _ = self._stream_clause_to_vocal_buffer(
+                        session=session,
+                        text=bridge_text,
+                        style=bridge_style,
+                        pause_after_sec=0.08,
+                        cancel_fn=_is_cancelled,
+                    )
+                    print(
+                        f"[StreamingKV] 🤝 REACTION BRIDGE ({bres.get('ms', 0):.0f}ms, tts={b_tts_ms:.0f}ms) -> 「{bridge_text}」",
+                        flush=True,
+                    )
+                    if _is_cancelled():
+                        return
+
+                # 4. Wait briefly for Planner replan while bridge audio is playing (non-blocking feel)
+                plan_directive = ""
+                if replan_done_ev is not None:
+                    wait_deadline = time.perf_counter() + 1.0
+                    while time.perf_counter() < wait_deadline and not replan_done_ev.is_set():
+                        if _is_cancelled():
+                            return
+                        # Stop waiting early if vocal buffer is about to run dry (< 0.35s)
+                        if bridge_text and session.vocal_buffer.buffered_turn_seconds < 0.35:
+                            break
+                        replan_done_ev.wait(timeout=0.04)
+                    board_out = replan_holder[0] if (replan_holder and replan_holder[0] is not None) else None
+                    if board_out is None and self.thinker is not None:
+                        _, snap_b = self.thinker.get_active_plan_snapshot()
+                        if snap_b is not None and snap_b.board_mode == "replan":
+                            board_out = snap_b
+                    if board_out is not None:
+                        plan_directive = board_out.to_plan_directive()
+                        print(
+                            f"[StreamingKV] 📋 PLAN MERGE READY ({(time.perf_counter()-t_start)*1000:.0f}ms) -> {plan_directive}",
+                            flush=True,
+                        )
+
+                if _is_cancelled():
+                    return
+
+                # 5. Phase 2: Seamlessly continue from `bridge_text` under the rewritten `[plan]`
+                parser = ClauseStreamParser(
+                    default_style=bridge_style,
+                    first_clause_min_comma_len=self.config.first_clause_min_comma_len,
+                    second_clause_min_comma_len=self.second_clause_min_comma_len,
+                    comma_pause_after_sec=self.config.comma_pause_after_sec,
+                )
+                throttle_fn = self._make_lookahead_throttle_fn(session, epoch)
+                raw_cont = self.kv_client.turn_plan_continue_stream(
+                    user_reaction=user_reaction,
+                    bridge_text=bridge_text,
+                    plan_directive=plan_directive,
+                    max_tokens=int(self.config.max_new_tokens),
+                    temperature=self.config.llm_temperature,
+                    throttle_fn=throttle_fn,
+                )
+
+                def _event_iter() -> Iterator[LLMStreamEvent]:
+                    for ev in raw_cont:
+                        if _is_cancelled():
+                            return
+                        if ev.get("event") == "token":
+                            piece = str(ev.get("text", ""))
+                            for parsed_ev in parser.feed(piece):
+                                if parsed_ev.kind == "clause" and parsed_ev.text.strip():
+                                    yield parsed_ev
+                        elif ev.get("event") == "done":
+                            break
+                    for parsed_ev in parser.finalize():
+                        if parsed_ev.kind == "clause" and parsed_ev.text.strip():
+                            yield parsed_ev
+
+                for ev_out in self._coalesce_post_first_clauses(
+                    _event_iter(),
+                    max_batch_chars=max(24, int(self.clause_batch_chars)),
+                    split_on_sentence_end=True,
+                ):
+                    if _is_cancelled():
+                        return
+                    if ev_out.kind != "clause" or not ev_out.text.strip():
+                        continue
+                    clause_text = self._strip_stage_directions(ev_out.text.strip())
+                    if not clause_text:
+                        continue
+                    sub_clauses = self._split_long_clause_for_tts(clause_text, max_chars=self.tts_max_clause_chars)
+                    for sub_idx, sub_text in enumerate(sub_clauses):
+                        if _is_cancelled():
+                            return
+                        with session.state_lock:
+                            if session.closed or session.generation_epoch != epoch:
+                                return
+                            session.current_planned_assistant_text += sub_text
+                        full_merged_parts.append(sub_text)
+                        is_last_sub = sub_idx == len(sub_clauses) - 1
+                        pause_s = ev_out.style.pause_after_sec if is_last_sub else 0.14
+                        self._stream_clause_to_vocal_buffer(
+                            session=session,
+                            text=sub_text,
+                            style=ev_out.style,
+                            pause_after_sec=pause_s,
+                            cancel_fn=_is_cancelled,
+                        )
+                        if _is_cancelled():
+                            return
+            except Exception as exc:
+                print(f"[StreamingKV] planner_reaction_merge error: {exc}", flush=True)
+            finally:
+                with session.state_lock:
+                    st_cur.speak_in_flight = False
+                    st_cur.last_user_activity_ts = time.monotonic()
+                if self.split_brain_enabled and self.thinker is not None and not session.closed:
+                    def _commit_reaction() -> None:
+                        wait_deadline = time.perf_counter() + 18.0
+                        was_interrupted = False
+                        while time.perf_counter() < wait_deadline:
+                            if session.closed:
+                                return
+                            if session.generation_epoch != epoch:
+                                was_interrupted = True
+                                break
+                            if not session.vocal_buffer.is_speaking:
+                                break
+                            time.sleep(0.08)
+                        ai_final = (
+                            (getattr(session.vocal_buffer, "last_interrupted_text", "") or "").strip()
+                            if was_interrupted
+                            else "".join(full_merged_parts).strip()
+                        )
+                        if self.thinker is not None and not session.closed and ai_final:
+                            self.thinker.submit_committed(
+                                user_transcript=user_reaction,
+                                ai_response_text=ai_final,
+                                acoustic_hint="AI発話中のユーザー反応",
+                            )
+
+                    Thread(target=_commit_reaction, daemon=True).start()
+
+        th = Thread(target=_merge_worker, daemon=True)
+        session.active_gen_thread = th
         th.start()
 
     def _launch_kv_steer_stream(
@@ -1821,6 +2145,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     bc_text = ev.get("text")
                 elif etype == "user_backchannel":
                     user_bc_text = str(ev.get("text") or "") or None
+                elif etype == "user_reaction":
+                    user_bc_text = f"⚡ {str(ev.get('text') or '').strip()}" or None
                 elif etype == "asr_partial":
                     user_asr_partial = str(ev.get("text") or "") or None
                 elif etype == "asr_final":

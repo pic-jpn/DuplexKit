@@ -200,6 +200,7 @@ class DuplexTuningConfig:
     overlap_yield_voiced_frames: int = 6
     mic_target_rms: float = 0.075
     mic_max_gain: float = 1.8
+    lookahead_throttle_sec: float = 1.4
 
 
 @dataclass

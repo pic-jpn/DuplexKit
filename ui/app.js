@@ -73,6 +73,7 @@
   const tbModelName = $("tbModelName");
   const tbGenMs = $("tbGenMs");
   const tbIntent = $("tbIntent");
+  const tbPlan = $("tbPlan");
   const tbSteer = $("tbSteer");
   const tbSummary = $("tbSummary");
 
@@ -493,13 +494,16 @@
   function renderThoughtBoard(board) {
     if (!board) return;
     thoughtBoardCard.classList.remove("hidden");
-    tbModeBadge.textContent = board.is_provisional
-      ? "MULTI-SEQ THINKER · PROVISIONAL"
-      : "MULTI-SEQ THINKER · COMMITTED";
+    const mode = String(board.board_mode || (board.is_provisional ? "provisional" : "committed")).toUpperCase();
+    tbModeBadge.textContent = `MULTI-SEQ PLANNER · ${mode}`;
+    tbModeBadge.classList.toggle("replan", mode === "REPLAN");
     tbEpochTag.textContent = `epoch ${board.epoch ?? 0} · rev ${board.revision ?? 0}`;
     tbModelName.textContent = board.model_name || "-";
     tbGenMs.textContent = board.gen_ms != null ? String(board.gen_ms) : "-";
     tbIntent.textContent = board.intent || "Waiting...";
+    if (tbPlan) {
+      tbPlan.textContent = board.plan && board.plan !== "NONE" ? board.plan : "NONE";
+    }
     const steerParts = [];
     if (board.facts && board.facts !== "NONE") steerParts.push(`facts: ${board.facts}`);
     if (board.steer && board.steer !== "NONE") steerParts.push(`steer: ${board.steer}`);
