@@ -24,6 +24,7 @@ from duplex_kit.audio.audio_utils import (
     resample_24k_to_16k_antialias as _resample_24k_to_16k_antialias,
 )
 from duplex_kit.audio.prosody_lite import StreamingProsodyTracker
+from duplex_kit.audio.speech_cpp_asr import SpeechCppASR
 from duplex_kit.config import DuplexKitConfig
 from duplex_kit.llm.clause_parser import ClauseStreamParser, LLMStreamEvent, SpeechStyleDirective
 from duplex_kit.llm.streaming_kv_brain import StreamingKVBrain
@@ -1905,6 +1906,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 p_int = float(res.get("p_int", 0.0))
                 asr_text = str(res.get("asr_text", "") or "").strip()
 
+                need_audio_steer_asr = False
+                ovl_frames_snap: List[torch.Tensor] = []
+                onset_snap = ""
+                steer_epoch = epoch
+                drop_cur = False
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch or not st.overlap_active:
                         return
@@ -1991,6 +1997,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         # 言いかけ断片での誤 STEER を防ぐため、ユーザーが言い終えた (user_finished) 時点で確定する
                         if user_finished:
                             reaction_text = cur_asr
+                            ovl_frames_snap = list(st.overlap_pcm_history) if not reaction_text else []
+                            onset_snap = st.overlap_onset_spoken_text
+                            st.overlap_onset_spoken_text = ""
+                            st.overlap_onset_ts = 0.0
                             st.overlap_active = False
                             st.overlap_chunk_frames.clear()
                             st.overlap_pcm_history.clear()
@@ -2011,11 +2021,15 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                 session.vocal_buffer.is_held
                                 or session.vocal_buffer.buffered_turn_seconds > 4.5
                             )
+                            need_audio_steer_asr = bool(
+                                not reaction_text
+                                and self.active_input_mode != "text_only"
+                                and self._sb_asr is not None
+                                and ovl_frames_snap
+                                and hasattr(self.kv_client, "turn_reaction_bridge")
+                            )
                             if reaction_text and hasattr(self.kv_client, "turn_reaction_bridge"):
                                 Thread(target=self.kv_client.overlap_end, daemon=True).start()
-                                onset_snap = st.overlap_onset_spoken_text
-                                st.overlap_onset_spoken_text = ""
-                                st.overlap_onset_ts = 0.0
                                 self._launch_kv_planner_reaction_merge(
                                     session=session,
                                     epoch=steer_epoch,
@@ -2023,6 +2037,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                     drop_current_clause=drop_cur,
                                     onset_spoken=onset_snap,
                                 )
+                            elif need_audio_steer_asr:
+                                pass
                             else:
                                 self._launch_kv_steer_stream(session, steer_epoch, drop_current_clause=drop_cur)
                         else:
@@ -2030,6 +2046,33 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
                             if st.overlap_voiced_frames >= 28:
                                 session.vocal_buffer.set_hold(True)
+
+                if action == "STEER" and user_finished and need_audio_steer_asr:
+                    transcribed_reaction = ""
+                    try:
+                        ovl_24k = torch.cat(ovl_frames_snap, dim=0)
+                        ovl_16k = _resample_24k_to_16k_antialias(ovl_24k)
+                        ovl_bytes = ovl_16k.contiguous().cpu().numpy().astype("float32").tobytes()
+                        if len(ovl_bytes) >= 1600 and self._sb_asr is not None:
+                            transcribed_reaction = (
+                                self._sb_asr.transcribe_pcm_f32(ovl_bytes, 16000) or ""
+                            ).strip()
+                    except Exception as exc:
+                        print(f"[StreamingKV] hybrid STEER ASR error: {exc}", flush=True)
+                    if transcribed_reaction:
+                        session.pending_events.put(
+                            {"type": "user_overlap_transcript", "text": transcribed_reaction, "final": True}
+                        )
+                        Thread(target=self.kv_client.overlap_end, daemon=True).start()
+                        self._launch_kv_planner_reaction_merge(
+                            session=session,
+                            epoch=steer_epoch,
+                            user_reaction=transcribed_reaction,
+                            drop_current_clause=drop_cur,
+                            onset_spoken=onset_snap,
+                        )
+                    else:
+                        self._launch_kv_steer_stream(session, steer_epoch, drop_current_clause=drop_cur)
             except Exception as exc:
                 print(f"[StreamingKV] overlap probe error: {exc}")
             finally:
@@ -2919,6 +2962,28 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 self.thinker.enable_thinking = bool(self.config.thinker.enable_thinking)
                 self.thinker.provisional_think_tokens = int(self.config.thinker.provisional_think_tokens)
                 self.thinker.committed_think_tokens = int(self.config.thinker.committed_think_tokens)
+            self._ensure_sb_asr()
+
+    def _ensure_sb_asr(self) -> None:
+        """Initialize background ASR helper when running in native Audio KV mode for Thinker/STEER."""
+        if self.is_mock or self.active_input_mode == "text_only":
+            return
+        if self._sb_asr is not None:
+            return
+        try:
+            ep = self.config.asr.resolved_endpoint_url()
+            self._sb_asr = SpeechCppASR(
+                endpoint_url=ep,
+                language=self.config.asr.language,
+                timeout_sec=float(self.config.asr.timeout_sec),
+            )
+            print(
+                f"[HybridAudioKV] background Thinker/STEER ASR ready: endpoint={ep}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[HybridAudioKV] background ASR unavailable (continuing audio-only): {exc}", flush=True)
+            self._sb_asr = None
 
     def reload_llm(self, reload_model: bool = True) -> None:
         """Reload the in-process LLM and/or system prompts according to `self.config`."""
@@ -2951,6 +3016,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         new_brain = StreamingKVBrain.from_config(self.config)
         self.kv_brain = new_brain
         self.kv_client = InProcessKVBrainClient(new_brain)
+        try:
+            self._apply_profile_calibration(self.kv_client.get_profile())
+        except Exception:
+            pass
 
         self.split_brain_enabled = bool(self.config.thinker.enabled)
         if self.split_brain_enabled:
@@ -2974,6 +3043,12 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 self.vap_detector.close()
             except Exception:
                 pass
+        if self._sb_asr is not None:
+            try:
+                self._sb_asr.close()
+            except Exception:
+                pass
+            self._sb_asr = None
         if self.thinker is not None:
             try:
                 self.thinker.close()

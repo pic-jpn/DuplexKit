@@ -232,6 +232,7 @@ class _BaseTurnInputFeeder:
         current_pos: int,
         pcm_f32_bytes: bytes = b"",
         text: Optional[str] = None,
+        strip_tentative_period: bool = False,
     ) -> Tuple[int, int, Dict[str, Any]]:
         """Returns (new_pos, n_emitted_or_changed, extra_meta)."""
         raise NotImplementedError
@@ -263,6 +264,7 @@ class _AudioTurnInputFeeder(_BaseTurnInputFeeder):
         current_pos: int,
         pcm_f32_bytes: bytes = b"",
         text: Optional[str] = None,
+        strip_tentative_period: bool = False,
     ) -> Tuple[int, int, Dict[str, Any]]:
         new_pos, n_rows = self.driver.audio_push_and_sync(
             seq_id=seq_id,
@@ -484,7 +486,7 @@ class StreamingKVBrain:
         system_template: Optional[str] = None,
     ):
         self.model_path = model_path
-        self.mmproj_path = ""  # TextKV-only reference implementation
+        self.mmproj_path = str(mmproj_path or "")
         self.n_ctx = int(n_ctx)
         self._enable_think_seq = bool(enable_think_seq)
         self._seq_think = int(seq_think)
@@ -3159,10 +3161,11 @@ class StreamingKVBrain:
 
     @classmethod
     def from_config(cls, config: DuplexKitConfig) -> "StreamingKVBrain":
-        """Build an in-process Single-model multi-seq TextKV brain from DuplexKitConfig."""
+        """Build an in-process Single-model multi-seq TextKV or Streaming Audio KV brain."""
+        mmproj = config.llm.resolved_mmproj_path()
         return cls(
             model_path=config.llm.resolved_model_path(),
-            mmproj_path="",
+            mmproj_path=mmproj,
             llama_dir=config.llm.resolved_llama_dir(),
             rocm_bin=config.llm.resolved_rocm_bin(),
             n_ctx=config.llm.n_ctx,
@@ -3172,7 +3175,7 @@ class StreamingKVBrain:
             asr_backend="speech_cpp",
             asr_endpoint=config.asr.resolved_endpoint_url(),
             asr_language=config.asr.language,
-            force_text_audio=True,
+            force_text_audio=(not bool(mmproj)),
             enable_prosody=config.audio.enable_prosody,
             system_template=config.prompts.load_foreground_system(),
         )

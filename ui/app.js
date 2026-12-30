@@ -347,9 +347,12 @@
       modelPresetPathHint.textContent = "";
       return;
     }
-    const availTag = found.available ? "Available" : "Model file not found";
+    const availTag = found.available ? "Available" : "Model/mmproj file not found";
+    const modeLabel = found.mmproj_filename
+      ? `Streaming Audio KV (${found.mmproj_filename})`
+      : "TextKV (Streaming ASR)";
     modelPresetDesc.textContent = `${found.description} (${availTag})`;
-    modelPresetPathHint.textContent = `Model: ${found.model_filename} | Prompt: ${(found.values && found.values["prompts.foreground_system"]) || "prompts/foreground_system.txt"}`;
+    modelPresetPathHint.textContent = `Model: ${found.model_filename} | Mode: ${modeLabel} | Prompt: ${(found.values && found.values["prompts.foreground_system"]) || "prompts/foreground_system.txt"}`;
   }
 
   function renderModelPresets(list, activeId) {
@@ -399,8 +402,9 @@
       renderConfigEditor(data.items || []);
 
       const thinkTag = serverInfo && serverInfo.thinker_enabled ? " + Thinker(seq2)" : "";
+      const modeTag = data.input_mode === "audio_stream" ? " [AudioKV]" : "";
       if (data.active_model) {
-        backendBadge.textContent = `${data.active_model}${thinkTag}`;
+        backendBadge.textContent = `${data.active_model}${modeTag}${thinkTag}`;
         if (tbModelName) tbModelName.textContent = data.active_model;
       }
       if (saveToFile && data.saved_path) {
@@ -499,7 +503,8 @@
         : "None (using preset voice)";
 
       const thinkTag = serverInfo.thinker_enabled ? " + Thinker(seq2)" : "";
-      backendBadge.textContent = `${serverInfo.model || "TextKV"}${thinkTag}`;
+      const modeTag = serverInfo.input_mode === "audio_stream" ? " [AudioKV]" : "";
+      backendBadge.textContent = `${serverInfo.model || "TextKV"}${modeTag}${thinkTag}`;
       apiStatusHint.textContent = `Connected (${serverInfo.mode} · ${serverInfo.sample_rate}Hz)`;
 
       if (serverInfo.thinker_enabled) {

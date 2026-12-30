@@ -110,10 +110,17 @@ class DuplexAPIServer:
     # REST Endpoints (OpenAI-compatible + DuplexKit helpers)
     # ------------------------------------------------------------------
     async def handle_health(self, request: web.Request) -> web.Response:
+        in_mode = getattr(self.engine, "active_input_mode", "text_only")
+        srv_mode = (
+            "mock"
+            if self.engine.is_mock
+            else ("single_model_audio_kv" if in_mode != "text_only" else "single_model_text_kv")
+        )
         return web.json_response(
             {
                 "status": "ok",
-                "mode": "mock" if self.engine.is_mock else "single_model_text_kv",
+                "mode": srv_mode,
+                "input_mode": in_mode,
                 "model": self.active_model_id,
                 "thinker_enabled": bool(self.engine.split_brain_enabled),
             }
@@ -141,7 +148,16 @@ class DuplexAPIServer:
                 "sample_rate": self.config.sample_rate,
                 "samples_per_frame": self.engine.samples_per_frame,
                 "frame_duration_ms": round(self.engine.frame_duration_sec * 1000.0, 2),
-                "mode": "mock" if self.engine.is_mock else "single_model_text_kv",
+                "mode": (
+                    "mock"
+                    if self.engine.is_mock
+                    else (
+                        "single_model_audio_kv"
+                        if getattr(self.engine, "active_input_mode", "text_only") != "text_only"
+                        else "single_model_text_kv"
+                    )
+                ),
+                "input_mode": getattr(self.engine, "active_input_mode", "text_only"),
                 "model": self.active_model_id,
                 "tts_backend": "mock" if self.engine.is_mock else "speech_cpp",
                 "asr_backend": "mock" if self.engine.is_mock else "speech_cpp",
@@ -214,6 +230,7 @@ class DuplexAPIServer:
                         "active_model_preset": detect_active_model_preset(
                             self.config, self.active_model_id
                         ),
+                        "input_mode": getattr(self.engine, "active_input_mode", "text_only"),
                         "model_reloaded": bool(res["model_changed"]),
                         "applied": res["applied"],
                         "saved_path": saved_path,

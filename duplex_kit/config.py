@@ -63,6 +63,7 @@ class UIConfig:
 @dataclass
 class LLMConfig:
     model_path: str = ""
+    mmproj_path: str = ""
     llama_dir: str = ""
     rocm_bin: str = ""
     profile: str = "auto"
@@ -70,6 +71,14 @@ class LLMConfig:
     n_gpu_layers: int = -1
     temperature: float = 0.4
     max_new_tokens: int = 640
+
+    def resolved_mmproj_path(self) -> str:
+        env = os.environ.get("DUPLEX_MMPROJ_PATH", "").strip()
+        if env:
+            return _resolve_path(env)
+        if self.mmproj_path:
+            return _resolve_path(self.mmproj_path)
+        return ""
 
     def resolved_model_path(self) -> str:
         env = os.environ.get("DUPLEX_MODEL_PATH", "").strip()
@@ -636,14 +645,16 @@ def apply_runtime_config_updates(cfg: DuplexKitConfig, updates: Dict[str, Any]) 
 
 
 # ---------------------------------------------------------------------------
-# Recommended Model Presets (Gemma 4 12B Q4_K_M / Gemma 4 E4B Q4_K_M)
+# Recommended Model Presets (Gemma 4 12B Q4_K_M / Gemma 4 E4B Q4_K_M TextKV & Audio KV)
 # ---------------------------------------------------------------------------
 MODEL_PRESETS: List[Dict[str, Any]] = [
     {
         "id": "gemma4_12b_q4",
-        "label": "Gemma 4 12B (Q4_K_M) — 高精度・標準推奨",
-        "description": "標準推奨構成（モデル 6.6GB / 応答品質・記憶精度重視）",
+        "label": "Gemma 4 12B (Q4_K_M · TextKV) — 高精度・標準推奨",
+        "description": "標準推奨構成（モデル 6.6GB / ASR経由TextKV・応答品質＆記憶精度重視）",
         "model_filename": "gemma-4-12b-it-Q4_K_M.gguf",
+        "mmproj_filename": "",
+        "input_mode": "text_only",
         "values": {
             "llm.temperature": 0.4,
             "llm.max_new_tokens": 640,
@@ -665,9 +676,11 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "gemma4_e4b_q4",
-        "label": "Gemma 4 E4B (Q4_K_M) — 省VRAM・高速推奨",
-        "description": "省VRAM構成（ROCm0 約4.0GiB / 低TTFA・E4B向け最適化プロンプト＆閾値）",
+        "label": "Gemma 4 E4B (Q4_K_M · TextKV) — 省VRAM・高速推奨",
+        "description": "省VRAM構成（ROCm0 約4.0GiB / ASR経由TextKV・低TTFA）",
         "model_filename": "gemma4-e4b-q4_k_m.gguf",
+        "mmproj_filename": "",
+        "input_mode": "text_only",
         "values": {
             "llm.temperature": 0.3,
             "llm.max_new_tokens": 640,
@@ -679,6 +692,32 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
             "duplex.speak_prob_threshold": 0.85,
             "duplex.speak_prob_paused_threshold": 0.65,
             "duplex.overlap_int_threshold": 0.30,
+            "duplex.lookahead_throttle_sec": 2.0,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system_e4b.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+    {
+        "id": "gemma4_e4b_q4_audio_kv",
+        "label": "Gemma 4 E4B (Q4_K_M · Streaming Audio KV) — ネイティブ音声直入力",
+        "description": "ネイティブ音声KV構成（ROCm0 約4.7GiB / ASR不要・抑揚認識で早出しゼロ）",
+        "model_filename": "gemma4-e4b-q4_k_m.gguf",
+        "mmproj_filename": "mmproj-gemma-4-E4B-it-Q8_0.gguf",
+        "input_mode": "audio_stream",
+        "values": {
+            "llm.temperature": 0.3,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.70,
+            "duplex.speak_prob_paused_threshold": 0.45,
+            "duplex.overlap_int_threshold": 0.12,
             "duplex.lookahead_throttle_sec": 2.0,
             "duplex.bc_cooldown_frames": 25,
             "duplex.tts_max_clause_chars": 44,
@@ -699,6 +738,9 @@ def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for preset in MODEL_PRESETS:
         p = _resolve_preset_model_path(preset["model_filename"])
+        mm_fname = str(preset.get("mmproj_filename") or "")
+        mm_path = _resolve_preset_model_path(mm_fname) if mm_fname else None
+        avail = p.is_file() and (mm_path is None or mm_path.is_file())
         out.append(
             {
                 "id": preset["id"],
@@ -706,7 +748,10 @@ def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
                 "description": preset["description"],
                 "model_filename": preset["model_filename"],
                 "model_path": str(p),
-                "available": p.is_file(),
+                "mmproj_filename": mm_fname,
+                "mmproj_path": str(mm_path) if mm_path is not None else "",
+                "input_mode": preset.get("input_mode", "text_only"),
+                "available": avail,
                 "values": dict(preset["values"]),
             }
         )
@@ -714,22 +759,24 @@ def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
 
 
 def detect_active_model_preset(cfg: DuplexKitConfig, active_model_id: str = "") -> str:
-    """Detect which recommended preset matches the currently loaded model."""
+    """Detect which recommended preset matches the currently loaded model + mmproj mode."""
     candidates = [
         Path(cfg.llm.resolved_model_path()).name.lower(),
         Path(cfg.llm.resolved_model_path()).stem.lower(),
         (active_model_id or "").strip().lower(),
     ]
+    active_mmproj = bool(cfg.llm.resolved_mmproj_path())
     for preset in MODEL_PRESETS:
         fname = preset["model_filename"].lower()
         fstem = Path(fname).stem.lower()
-        if any(c in (fname, fstem) for c in candidates if c):
+        wants_mmproj = bool(preset.get("mmproj_filename"))
+        if wants_mmproj == active_mmproj and any(c in (fname, fstem) for c in candidates if c):
             return preset["id"]
     return "custom"
 
 
 def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
-    """Apply a recommended model preset (model path + prompts + runtime tuning) to `cfg`."""
+    """Apply a recommended model preset (model path + mmproj + prompts + runtime tuning) to `cfg`."""
     target = next((p for p in MODEL_PRESETS if p["id"] == preset_id), None)
     if target is None:
         valid = [p["id"] for p in MODEL_PRESETS]
@@ -741,11 +788,23 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
             f"Model file for preset '{preset_id}' not found: {model_path}"
         )
 
+    mm_fname = str(target.get("mmproj_filename") or "")
+    mm_path_str = ""
+    if mm_fname:
+        mm_path = _resolve_preset_model_path(mm_fname)
+        if not cfg.mock and not mm_path.is_file():
+            raise FileNotFoundError(
+                f"mmproj file for preset '{preset_id}' not found: {mm_path}"
+            )
+        mm_path_str = str(mm_path)
+
     prev_model_path = cfg.llm.resolved_model_path()
+    prev_mmproj_path = cfg.llm.resolved_mmproj_path()
     prev_fg_prompt = cfg.prompts.foreground_system
     prev_th_prompt = cfg.prompts.thinker_system
 
     cfg.llm.model_path = str(model_path)
+    cfg.llm.mmproj_path = mm_path_str
 
     values = dict(target["values"])
     runtime_updates = {k: v for k, v in values.items() if not k.startswith("prompts.")}
@@ -766,6 +825,9 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
     model_changed = os.path.normcase(os.path.abspath(prev_model_path)) != os.path.normcase(
         os.path.abspath(str(model_path))
     )
+    prev_mm_norm = os.path.normcase(os.path.abspath(prev_mmproj_path)) if prev_mmproj_path else ""
+    new_mm_norm = os.path.normcase(os.path.abspath(mm_path_str)) if mm_path_str else ""
+    mmproj_changed = prev_mm_norm != new_mm_norm
     prompt_changed = (
         prev_fg_prompt != cfg.prompts.foreground_system
         or prev_th_prompt != cfg.prompts.thinker_system
@@ -773,8 +835,9 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
     return {
         "preset_id": preset_id,
         "model_path": str(model_path),
+        "mmproj_path": mm_path_str,
         "applied": applied,
-        "model_changed": model_changed,
+        "model_changed": bool(model_changed or mmproj_changed),
         "prompt_changed": prompt_changed,
     }
 
