@@ -424,6 +424,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 self._apply_profile_calibration(prof)
             except Exception:
                 pass
+        # Always let explicit config / active model preset take precedence over generic profile defaults.
+        self.apply_runtime_config()
 
     def _apply_profile_calibration(self, info: Dict[str, Any]) -> None:
         if not isinstance(info, dict):
@@ -2917,6 +2919,54 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 self.thinker.enable_thinking = bool(self.config.thinker.enable_thinking)
                 self.thinker.provisional_think_tokens = int(self.config.thinker.provisional_think_tokens)
                 self.thinker.committed_think_tokens = int(self.config.thinker.committed_think_tokens)
+
+    def reload_llm(self, reload_model: bool = True) -> None:
+        """Reload the in-process LLM and/or system prompts according to `self.config`."""
+        if self.is_mock:
+            self.apply_runtime_config()
+            return
+
+        if not reload_model and self.kv_brain is not None:
+            self.kv_brain.system_template = self.config.prompts.load_foreground_system()
+            if self.thinker is not None:
+                self.thinker.system_prompt = self.config.prompts.load_thinker_system()
+            self.apply_runtime_config()
+            return
+
+        # Close existing thinker & brain before loading the new GGUF to free GPU VRAM cleanly.
+        if self.thinker is not None:
+            try:
+                self.thinker.close()
+            except Exception:
+                pass
+            self.thinker = None
+        if self.kv_brain is not None:
+            try:
+                self.kv_brain.close()
+            except Exception:
+                pass
+            self.kv_brain = None
+            self.kv_client = None
+
+        new_brain = StreamingKVBrain.from_config(self.config)
+        self.kv_brain = new_brain
+        self.kv_client = InProcessKVBrainClient(new_brain)
+
+        self.split_brain_enabled = bool(self.config.thinker.enabled)
+        if self.split_brain_enabled:
+            self.thinker = SplitBrainThinker(
+                model_name=str(getattr(new_brain, "model_name", "") or "thinker"),
+                enable_thinking=bool(self.config.thinker.enable_thinking),
+                provisional_think_tokens=int(self.config.thinker.provisional_think_tokens),
+                committed_think_tokens=int(self.config.thinker.committed_think_tokens),
+                system_prompt=self.config.prompts.load_thinker_system(),
+                in_process_brain=new_brain,
+                on_provisional=self._on_thinker_provisional,
+                on_committed=self._on_thinker_committed,
+                on_plan=self._on_thinker_plan,
+            )
+
+        self.apply_runtime_config()
 
     def close(self) -> None:
         if self.vap_detector is not None:

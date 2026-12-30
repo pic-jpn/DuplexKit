@@ -37,6 +37,14 @@
   const btnApplyConfig = $("btnApplyConfig");
   const btnSaveConfigFile = $("btnSaveConfigFile");
 
+  // Recommended model preset switcher
+  const modelPresetSelect = $("modelPresetSelect");
+  const modelPresetDesc = $("modelPresetDesc");
+  const modelPresetPathHint = $("modelPresetPathHint");
+  const modelPresetHint = $("modelPresetHint");
+  const btnApplyModelPreset = $("btnApplyModelPreset");
+  const btnSaveModelPreset = $("btnSaveModelPreset");
+
   // Demo toolbar & indicators
   const btnBackSetup = $("btnBackSetup");
   const activeProfileSummary = $("activeProfileSummary");
@@ -83,6 +91,8 @@
   let serverInfo = null;
   let presets = [];
   let configItems = [];
+  let modelPresets = [];
+  let activeModelPreset = "";
   let savedConfig = {
     apiBaseUrl: "http://127.0.0.1:8000",
     speakerId: "spk_bright_assistant",
@@ -328,6 +338,90 @@
     return values;
   }
 
+  function updateModelPresetDetails() {
+    if (!modelPresetSelect) return;
+    const selId = modelPresetSelect.value;
+    const found = modelPresets.find((p) => p.id === selId);
+    if (!found) {
+      modelPresetDesc.textContent = "Select a recommended LLM preset to apply its model and tuned parameters.";
+      modelPresetPathHint.textContent = "";
+      return;
+    }
+    const availTag = found.available ? "Available" : "Model file not found";
+    modelPresetDesc.textContent = `${found.description} (${availTag})`;
+    modelPresetPathHint.textContent = `Model: ${found.model_filename} | Prompt: ${(found.values && found.values["prompts.foreground_system"]) || "prompts/foreground_system.txt"}`;
+  }
+
+  function renderModelPresets(list, activeId) {
+    modelPresets = list || [];
+    activeModelPreset = activeId || "";
+    if (!modelPresetSelect) return;
+    modelPresetSelect.innerHTML = "";
+    if (!modelPresets.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No model presets available";
+      modelPresetSelect.appendChild(opt);
+      updateModelPresetDetails();
+      return;
+    }
+    for (const p of modelPresets) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const suffix = p.available ? "" : " (Not Found)";
+      const activeTag = p.id === activeModelPreset ? " [Active]" : "";
+      opt.textContent = `${p.label}${activeTag}${suffix}`;
+      modelPresetSelect.appendChild(opt);
+    }
+    if (modelPresets.some((p) => p.id === activeModelPreset)) {
+      modelPresetSelect.value = activeModelPreset;
+    }
+    updateModelPresetDetails();
+  }
+
+  async function submitModelPreset(saveToFile) {
+    if (!modelPresetSelect || !modelPresetSelect.value) return;
+    const base = getApiBaseUrl();
+    const presetId = modelPresetSelect.value;
+    btnApplyModelPreset.disabled = true;
+    btnSaveModelPreset.disabled = true;
+    modelPresetHint.textContent = "Switching model & applying preset...";
+    try {
+      const resp = await fetch(`${base}/v1/duplex/model-preset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset_id: presetId, save_to_file: Boolean(saveToFile) }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+
+      renderModelPresets(data.model_presets || modelPresets, data.active_model_preset || presetId);
+      renderConfigEditor(data.items || []);
+
+      const thinkTag = serverInfo && serverInfo.thinker_enabled ? " + Thinker(seq2)" : "";
+      if (data.active_model) {
+        backendBadge.textContent = `${data.active_model}${thinkTag}`;
+        if (tbModelName) tbModelName.textContent = data.active_model;
+      }
+      if (saveToFile && data.saved_path) {
+        configSourceHint.textContent = `Source: ${data.saved_path}`;
+        modelPresetHint.textContent = data.model_reloaded
+          ? "Model reloaded & saved to config.toml"
+          : "Preset applied & saved to config.toml";
+      } else {
+        modelPresetHint.textContent = data.model_reloaded
+          ? "Model reloaded & preset applied"
+          : "Preset applied";
+      }
+      setTimeout(() => { modelPresetHint.textContent = ""; }, 4000);
+    } catch (err) {
+      modelPresetHint.textContent = `Error: ${err.message}`;
+    } finally {
+      btnApplyModelPreset.disabled = false;
+      btnSaveModelPreset.disabled = false;
+    }
+  }
+
   async function fetchRuntimeConfig() {
     const base = getApiBaseUrl();
     try {
@@ -335,6 +429,7 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       configSourceHint.textContent = `Source: ${data.config_source || "defaults"}`;
+      renderModelPresets(data.model_presets || [], data.active_model_preset || "");
       renderConfigEditor(data.items || []);
     } catch (err) {
       configSourceHint.textContent = `Failed to load config: ${err.message}`;
@@ -842,6 +937,15 @@
 
   btnApplyConfig.addEventListener("click", () => submitRuntimeConfig(false));
   btnSaveConfigFile.addEventListener("click", () => submitRuntimeConfig(true));
+  if (modelPresetSelect) {
+    modelPresetSelect.addEventListener("change", () => updateModelPresetDetails());
+  }
+  if (btnApplyModelPreset) {
+    btnApplyModelPreset.addEventListener("click", () => submitModelPreset(false));
+  }
+  if (btnSaveModelPreset) {
+    btnSaveModelPreset.addEventListener("click", () => submitModelPreset(true));
+  }
 
   speakerSelect.addEventListener("change", () => {
     const found = presets.find((p) => p.id === speakerSelect.value);

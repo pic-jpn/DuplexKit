@@ -635,6 +635,150 @@ def apply_runtime_config_updates(cfg: DuplexKitConfig, updates: Dict[str, Any]) 
     return applied
 
 
+# ---------------------------------------------------------------------------
+# Recommended Model Presets (Gemma 4 12B Q4_K_M / Gemma 4 E4B Q4_K_M)
+# ---------------------------------------------------------------------------
+MODEL_PRESETS: List[Dict[str, Any]] = [
+    {
+        "id": "gemma4_12b_q4",
+        "label": "Gemma 4 12B (Q4_K_M) — 高精度・標準推奨",
+        "description": "標準推奨構成（モデル 6.6GB / 応答品質・記憶精度重視）",
+        "model_filename": "gemma-4-12b-it-Q4_K_M.gguf",
+        "values": {
+            "llm.temperature": 0.4,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.75,
+            "duplex.speak_prob_paused_threshold": 0.52,
+            "duplex.overlap_int_threshold": 0.6,
+            "duplex.lookahead_throttle_sec": 3.5,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+    {
+        "id": "gemma4_e4b_q4",
+        "label": "Gemma 4 E4B (Q4_K_M) — 省VRAM・高速推奨",
+        "description": "省VRAM構成（ROCm0 約4.0GiB / 低TTFA・E4B向け最適化プロンプト＆閾値）",
+        "model_filename": "gemma4-e4b-q4_k_m.gguf",
+        "values": {
+            "llm.temperature": 0.3,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.85,
+            "duplex.speak_prob_paused_threshold": 0.65,
+            "duplex.overlap_int_threshold": 0.30,
+            "duplex.lookahead_throttle_sec": 2.0,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system_e4b.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+]
+
+
+def _resolve_preset_model_path(filename: str) -> Path:
+    return _default_data_dir() / "models" / filename
+
+
+def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
+    """Return all recommended model presets with local availability."""
+    out: List[Dict[str, Any]] = []
+    for preset in MODEL_PRESETS:
+        p = _resolve_preset_model_path(preset["model_filename"])
+        out.append(
+            {
+                "id": preset["id"],
+                "label": preset["label"],
+                "description": preset["description"],
+                "model_filename": preset["model_filename"],
+                "model_path": str(p),
+                "available": p.is_file(),
+                "values": dict(preset["values"]),
+            }
+        )
+    return out
+
+
+def detect_active_model_preset(cfg: DuplexKitConfig, active_model_id: str = "") -> str:
+    """Detect which recommended preset matches the currently loaded model."""
+    candidates = [
+        Path(cfg.llm.resolved_model_path()).name.lower(),
+        Path(cfg.llm.resolved_model_path()).stem.lower(),
+        (active_model_id or "").strip().lower(),
+    ]
+    for preset in MODEL_PRESETS:
+        fname = preset["model_filename"].lower()
+        fstem = Path(fname).stem.lower()
+        if any(c in (fname, fstem) for c in candidates if c):
+            return preset["id"]
+    return "custom"
+
+
+def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
+    """Apply a recommended model preset (model path + prompts + runtime tuning) to `cfg`."""
+    target = next((p for p in MODEL_PRESETS if p["id"] == preset_id), None)
+    if target is None:
+        valid = [p["id"] for p in MODEL_PRESETS]
+        raise ValueError(f"Unknown model preset {preset_id!r}; expected one of {valid}")
+
+    model_path = _resolve_preset_model_path(target["model_filename"])
+    if not cfg.mock and not model_path.is_file():
+        raise FileNotFoundError(
+            f"Model file for preset '{preset_id}' not found: {model_path}"
+        )
+
+    prev_model_path = cfg.llm.resolved_model_path()
+    prev_fg_prompt = cfg.prompts.foreground_system
+    prev_th_prompt = cfg.prompts.thinker_system
+
+    cfg.llm.model_path = str(model_path)
+
+    values = dict(target["values"])
+    runtime_updates = {k: v for k, v in values.items() if not k.startswith("prompts.")}
+    applied = apply_runtime_config_updates(cfg, runtime_updates)
+
+    # Also apply non-schema duplex/prompt fields explicitly
+    if "duplex.speak_prob_threshold" in values:
+        cfg.duplex.speak_prob_threshold = float(values["duplex.speak_prob_threshold"])
+        if "duplex.speak_prob_threshold" not in applied:
+            applied.append("duplex.speak_prob_threshold")
+    if "prompts.foreground_system" in values:
+        cfg.prompts.foreground_system = str(values["prompts.foreground_system"])
+        applied.append("prompts.foreground_system")
+    if "prompts.thinker_system" in values:
+        cfg.prompts.thinker_system = str(values["prompts.thinker_system"])
+        applied.append("prompts.thinker_system")
+
+    model_changed = os.path.normcase(os.path.abspath(prev_model_path)) != os.path.normcase(
+        os.path.abspath(str(model_path))
+    )
+    prompt_changed = (
+        prev_fg_prompt != cfg.prompts.foreground_system
+        or prev_th_prompt != cfg.prompts.thinker_system
+    )
+    return {
+        "preset_id": preset_id,
+        "model_path": str(model_path),
+        "applied": applied,
+        "model_changed": model_changed,
+        "prompt_changed": prompt_changed,
+    }
+
+
 def _toml_literal(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
