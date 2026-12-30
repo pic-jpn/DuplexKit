@@ -301,9 +301,10 @@ class TurnPolicy:
         """Acoustic check (MaAI or silence fallback) for when overlapping user speech ends."""
         if silence_frames < 1:
             return False
-        # Even when MaAI VAP is active, cap silence wait at 4 frames (320ms) so AI playback
-        # does not keep vap_p_now artificially depressed and delay overlap finalization.
-        if silence_frames >= 4:
+        # Even when MaAI VAP is active, cap silence wait at 6 frames (480ms) so AI playback
+        # does not keep vap_p_now artificially depressed while avoiding premature cut on brief
+        # intra-utterance pauses (e.g. "あ、案1がいいね！" + 250ms + "それ詳しく教えて。").
+        if silence_frames >= 6:
             return True
         if vap_ready:
             return vap_p_now >= self.profile(eagerness).vap_turn_end_thr

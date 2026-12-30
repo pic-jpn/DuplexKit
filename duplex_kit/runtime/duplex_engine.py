@@ -401,6 +401,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.active_profile_name = "default"
         self.active_input_mode = "text_only"
         self.supports_vision = False
+        self.enable_listening_backchannel = False
         self.turn_policy = TurnPolicy(
             speak_prob_paused_threshold=self.speak_prob_paused_threshold,
             bc_cooldown_floor_frames=self.bc_cooldown_frames,
@@ -2140,15 +2141,19 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 with session.state_lock:
                     st_merge.active_reaction_directive = immediate_directive
 
-                # Phase 1: Immediate rollback (`seq_rm`) + 1-clause reaction bridge on Talker (seq_id=0)
-                bres = self.kv_client.turn_reaction_bridge(
-                    spoken_text=committed_spoken,
-                    user_reaction=user_reaction,
-                    unplayed_text=discarded_remaining,
-                    onset_spoken_text=onset_clean,
-                    max_tokens=36,
-                    temperature=self.config.llm_temperature,
-                )
+                # Phase 1: Immediate rollback (`seq_rm`) + 1-clause reaction bridge on Talker (seq_id=0).
+                # Skip audible bridge when listening backchannels are disabled to avoid brief mid-overlap fillers.
+                if self.enable_listening_backchannel:
+                    bres = self.kv_client.turn_reaction_bridge(
+                        spoken_text=committed_spoken,
+                        user_reaction=user_reaction,
+                        unplayed_text=discarded_remaining,
+                        onset_spoken_text=onset_clean,
+                        max_tokens=36,
+                        temperature=self.config.llm_temperature,
+                    )
+                else:
+                    bres = {"ok": False, "text": "", "style": "natural", "ms": 0.0}
                 if _is_cancelled():
                     return
                 if bres.get("ok") and str(bres.get("text", "")).strip():
