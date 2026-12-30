@@ -1492,11 +1492,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             initial_plan_submitted = False
 
             def _maybe_submit_initial_plan(first_spoken: str) -> None:
-                nonlocal initial_plan_submitted
+                nonlocal initial_plan_submitted, sb_turn_transcript
                 if initial_plan_submitted:
                     return
                 initial_plan_submitted = True
-                if self.split_brain_enabled and self.thinker is not None and sb_turn_transcript:
+                if not (self.split_brain_enabled and self.thinker is not None):
+                    return
+                if sb_turn_transcript:
                     _, cur_plan_b = self.thinker.get_active_plan_snapshot()
                     if cur_plan_b is None or not cur_plan_b.has_active_plan:
                         self.thinker.submit_initial_plan(
@@ -1504,6 +1506,31 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             ai_spoken_so_far=first_spoken,
                             acoustic_hint=sb_turn_acoustic,
                         )
+                elif (
+                    self.active_input_mode != "text_only"
+                    and self._sb_asr is not None
+                    and len(sb_turn_pcm) >= 3200
+                ):
+                    def _bg_initial_plan() -> None:
+                        nonlocal sb_turn_transcript
+                        try:
+                            u_txt = (self._sb_asr.transcribe_pcm_f32(sb_turn_pcm, 16000) or "").strip()
+                            if not u_txt or session.closed:
+                                return
+                            sb_turn_transcript = u_txt
+                            session.pending_events.put({"type": "asr_final", "text": u_txt})
+                            if self.thinker is not None:
+                                _, cur_plan_b = self.thinker.get_active_plan_snapshot()
+                                if cur_plan_b is None or not cur_plan_b.has_active_plan:
+                                    self.thinker.submit_initial_plan(
+                                        user_transcript=u_txt,
+                                        ai_spoken_so_far=first_spoken,
+                                        acoustic_hint=sb_turn_acoustic,
+                                    )
+                        except Exception as exc:
+                            print(f"[HybridAudioKV] initial_plan ASR error: {exc}", flush=True)
+
+                    Thread(target=_bg_initial_plan, daemon=True).start()
 
             if prefetched is not None and prefill_text:
                 _maybe_submit_initial_plan(prefill_text)
