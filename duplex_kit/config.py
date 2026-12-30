@@ -180,10 +180,10 @@ class DuplexTuningConfig:
     backchannel_max_duration_sec: float = 1.65
     backchannel_soft_duck_gain: float = 0.74
     first_clause_min_comma_len: int = 5
-    second_clause_min_comma_len: int = 16
+    second_clause_min_comma_len: int = 10
     comma_pause_after_sec: float = 0.06
-    clause_batch_chars: int = 44
-    tts_max_clause_chars: int = 56
+    clause_batch_chars: int = 24
+    tts_max_clause_chars: int = 44
 
     turn_eagerness: str = "medium"  # "low" | "medium" | "high" | "auto"
     chunk_frames: int = 3
@@ -200,7 +200,9 @@ class DuplexTuningConfig:
     overlap_yield_voiced_frames: int = 6
     mic_target_rms: float = 0.075
     mic_max_gain: float = 1.8
-    lookahead_throttle_sec: float = 1.4
+    lookahead_throttle_sec: float = 3.5
+    enable_listening_backchannel: bool = True
+    enable_reaction_bridge: bool = False
 
 
 @dataclass
@@ -524,9 +526,23 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "label": "Talker Lookahead Buffer (sec)",
         "type": "number",
         "min": 0.4,
-        "max": 4.0,
+        "max": 6.0,
         "step": 0.1,
         "description": "Throttles Talker token generation once TTS playback buffer reaches this duration, minimizing rollback waste and freeing GPU slices for seq_id=2 Planner.",
+    },
+    {
+        "key": "duplex.enable_listening_backchannel",
+        "section": "Duplex & Turn-Taking",
+        "label": "Enable Listening Backchannels",
+        "type": "boolean",
+        "description": "Allow short non-intrusive backchannels (e.g. 'はい', 'ええ') during natural breath pauses while the user is speaking.",
+    },
+    {
+        "key": "duplex.enable_reaction_bridge",
+        "section": "Duplex & Turn-Taking",
+        "label": "Enable Overlap Reaction Bridge",
+        "type": "boolean",
+        "description": "Emit a separate 1-clause acknowledgement bridge before Planner replanning on STEER overlaps (disable to merge directly into Phase 2).",
     },
     {
         "key": "duplex.backchannel_gain",

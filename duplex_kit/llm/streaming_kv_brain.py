@@ -1079,14 +1079,14 @@ class StreamingKVBrain:
 
         fallback = {
             "neutral": ["はい", "ええ", "なるほど", "そうですね"],
-            "empathy": ["いいですね", "そうなんですね", "それは素敵ですね"],
+            "empathy": ["そうなんですね", "なるほどですね", "たしかに"],
         }
         t0 = time.perf_counter()
         prompt_user = (
             "以下のペルソナが音声会話で聞き手として使う自然な短い相槌（各2〜6文字）をJSONのみで出力してください。\n"
             f"ペルソナ: {key}\n"
             '形式: {"neutral": ["促し1", "促し2", "促し3", "促し4"], "empathy": ["共感1", "共感2", "共感3"]}\n'
-            "注意: 話の腰を折らない短い表現のみ。JSON以外は一切出力しない。"
+            "注意: 話の腰を折らない控えめで短い表現のみ。汎用的な感嘆・過剰な評価表現は避ける。JSON以外は一切出力しない。"
         )
         prompt_str = (
             self.profile.user_text_open()
@@ -2152,8 +2152,8 @@ class StreamingKVBrain:
                     f"{u_clean}\n"
                     f"[memo: 直前のAI発話で実際に声に出したのは「{spoken_fact}」まで（これ以降はまだ一切話していない）。"
                     f"{onset_note}"
-                    "すでに口に出した内容への同調・選択・要望には、『いいですね』等の汎用フレーズに逃げず、"
-                    "直前の具体的な対象名や相手の反応に合わせて自然に受ける短い1文節を話す。"
+                    "すでに口に出した内容への同調・選択・要望には、直前の具体的な対象名や相手の意図に即して"
+                    "自然に受ける短い1文節（5〜14文字）を話す。"
                     "逆に、まだ一度も口に出していない案番号や具体名をユーザーが先に選んだ場合は、"
                     "まだ話していないことを軽くツッコミつつ案内する短い1文節を話す]"
                 )
@@ -2243,14 +2243,16 @@ class StreamingKVBrain:
         bridge_text: str = "",
         plan_directive: str = "",
         unplayed_text: str = "",
+        spoken_text: Optional[str] = None,
         max_tokens: int = 220,
         temperature: Optional[float] = None,
         throttle_fn: Optional[Callable[[], bool]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """
         Phase 2 of in-flight reaction merge on seq_id=0 (Talker):
-        Injects the user reaction + rewritten Planner `[plan]` directive at `_pos0_reaction_anchor`,
-        prefills `bridge_text` (already spoken in Phase 1), and seamlessly streams the new plan's
+        Injects the user reaction + rewritten Planner `[plan]` directive at `_pos0_reaction_anchor`
+        (rolling back unplayed tokens via `seq_rm` first if Phase 1 bridge was skipped),
+        prefills `bridge_text` (if spoken in Phase 1), and seamlessly streams the new plan's
         continuation with lookahead throttling & clause KV checkpoints enabled.
         """
         t0 = time.perf_counter()
@@ -2273,6 +2275,8 @@ class StreamingKVBrain:
             if self._reaction_bridge_active and self._pos0_reaction_anchor >= self.pos0_sys and self.pos0 > self._pos0_reaction_anchor:
                 self.driver.seq_rm(self._seq_main, self._pos0_reaction_anchor, -1)
                 self.pos0 = self._pos0_reaction_anchor
+            elif not self._reaction_bridge_active and spoken_text is not None:
+                self._rollback_seq0_to_spoken_locked(spoken_text)
             self._reaction_bridge_active = False
             self.pos0_ai_start = self.pos0
 
@@ -2280,20 +2284,30 @@ class StreamingKVBrain:
             self._current_turn_user_text = u_clean
             self._current_turn_recorded_in_history = False
             dir_clean = (plan_directive or "").strip()
-            unplayed_trim = (unplayed_text or "").strip()[:80]
-            unplayed_hint = f" / 未再生部分:「{unplayed_trim}」" if unplayed_trim else ""
+            del unplayed_text  # Never leak unplayed draft text into Talker prompt as if already spoken
+            spoken_trim = (spoken_text or "").strip()[-80:] if spoken_text is not None else ""
+            spoken_ground = (
+                f"実際に声に出したのは「{spoken_trim or '（まだ何も声に出していない）'}」まで（これ以降はまだ一切話していない）。"
+                if spoken_text is not None
+                else ""
+            )
+            bridge_clean = (bridge_text or "").strip()
+            cont_cue = "先頭の一言に続けて違和感なく本題へ繋ぎ、" if bridge_clean else "直前の発話から自然に本題へ繋ぎ、"
+            unspoken_guard = (
+                "まだ声に出していない案や具体名への先走り反応なら『まだお話ししていませんよ』等と軽くツッコミを入れてから改めて案内し、"
+                "話したふりは絶対にしないこと"
+            )
             if dir_clean and not dir_clean.upper().startswith("NONE"):
                 user_msg = (
                     f"{u_clean}\n"
-                    f"[memo: {dir_clean}{unplayed_hint} / ※先頭の一言に続けて違和感なく本題へ繋ぎ、未再生だった内容を話したふりはしないこと]"
+                    f"[memo: {spoken_ground}{dir_clean} / ※{cont_cue}{unspoken_guard}]"
                 )
             else:
                 user_msg = (
                     f"{u_clean}\n"
-                    f"[memo: 直前に実際に声に出した内容だけを踏まえ{unplayed_hint}、先頭の一言に続けて未再生内容を話したふりせず自然に続きを話す]"
+                    f"[memo: {spoken_ground}直前に実際に声に出した内容だけを踏まえ、{cont_cue}{unspoken_guard}]"
                 )
 
-            bridge_clean = (bridge_text or "").strip()
             pstr = (
                 self.profile.format_user_text_turn(user_msg)
                 + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"

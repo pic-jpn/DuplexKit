@@ -95,12 +95,12 @@ barge_in_provisional_duck_gain = 0.55
 backchannel_gain = 0.72
 backchannel_max_duration_sec = 1.65
 backchannel_soft_duck_gain = 0.74
-first_clause_min_comma_len = 6
-second_clause_min_comma_len = 18
+first_clause_min_comma_len = 5
+second_clause_min_comma_len = 10
 comma_pause_after_sec = 0.06
-clause_batch_chars = 44
+clause_batch_chars = 24
 # Max characters per single TTS synthesis call (keeps zero-shot reference voice stable on long replies)
-tts_max_clause_chars = 48
+tts_max_clause_chars = 44
 
 # Streaming KV probe thresholds (can be refined by model profile calibration)
 # OpenAI Realtime compatible turn-taking eagerness: "low" (patient / long monologue), "medium" (balanced), "high" (snappy)
@@ -118,6 +118,8 @@ overlap_int_threshold = 0.20
 overlap_max_hold_frames = 5
 overlap_yield_voiced_frames = 6
 mic_target_rms = 0.075
+enable_listening_backchannel = true
+enable_reaction_bridge = false
 mic_max_gain = 1.8
 lookahead_throttle_sec = 1.4
 

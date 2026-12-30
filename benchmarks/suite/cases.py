@@ -332,6 +332,8 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
                 label="premature_reaction_before_spoken",
             ),
         ),
+        expected_keywords=("まだ", "これから", "言って", "話して", "お話し", "お伝え", "紹介して", "気が早"),
+        min_keyword_hits=1,
         expect_barge_in="steer_or_yield",
         max_premature_cut_ins=None,
     ),

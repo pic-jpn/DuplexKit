@@ -283,10 +283,9 @@ class TurnPolicy:
         if voiced_frames < 6:
             return False
         if is_text_only:
-            vap_closing = (not vap_ready) or (vap_p_fut >= 0.48)
-            return (silence_frames >= 1 and p_s >= 0.35) or (
-                silence_frames == 0 and voiced_frames >= 10 and p_s >= 0.88 and p_w <= 0.08 and vap_closing
-            )
+            # Never launch a ~1s blocking GPU prefetch while sil==0 (user still speaking);
+            # doing so starves the next turn_push_probe() and causes sil=0 -> sil=28 TTFA spikes.
+            return silence_frames >= 1 and p_s >= 0.35
         return (silence_frames >= 1 and (p_s >= 0.16 or (p_s + p_b) >= 0.25)) or (
             silence_frames == 0 and p_s >= 0.42
         )

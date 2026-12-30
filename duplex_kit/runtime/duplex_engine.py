@@ -212,6 +212,7 @@ class InProcessKVBrainClient:
         bridge_text: str = "",
         plan_directive: str = "",
         unplayed_text: str = "",
+        spoken_text: Optional[str] = None,
         max_tokens: int = 220,
         temperature: float = 0.35,
         throttle_fn: Optional[Any] = None,
@@ -221,6 +222,7 @@ class InProcessKVBrainClient:
             bridge_text=bridge_text,
             plan_directive=plan_directive,
             unplayed_text=unplayed_text,
+            spoken_text=spoken_text,
             max_tokens=max_tokens,
             temperature=temperature,
             throttle_fn=throttle_fn,
@@ -398,10 +400,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.mic_max_gain = float(d.mic_max_gain)
         self.tts_max_clause_chars = max(16, int(d.tts_max_clause_chars))
         self.lookahead_throttle_sec = max(0.0, float(getattr(d, "lookahead_throttle_sec", 1.4)))
+        self.enable_listening_backchannel = bool(getattr(d, "enable_listening_backchannel", True))
+        self.enable_reaction_bridge = bool(getattr(d, "enable_reaction_bridge", False))
         self.active_profile_name = "default"
         self.active_input_mode = "text_only"
         self.supports_vision = False
-        self.enable_listening_backchannel = False
+        self.enable_listening_backchannel = bool(getattr(d, "enable_listening_backchannel", True))
+        self.enable_reaction_bridge = bool(getattr(d, "enable_reaction_bridge", False))
         self.turn_policy = TurnPolicy(
             speak_prob_paused_threshold=self.speak_prob_paused_threshold,
             bc_cooldown_floor_frames=self.bc_cooldown_frames,
@@ -659,15 +664,15 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         )
         # Two-tier backchannel policy:
         #   - Layer 1 ("neutral"): 0ms pre-cached continuer ("はい" / "ええ" / "なるほど") for normal breath pauses
-        #   - Layer 2 ("empathy"): LLM contextual assessment ONLY on non-mid vocal tension/emotion or deeper pause
-        #     after an initial continuer, never twice in a row.
+        #   - Layer 2 ("empathy"): LLM contextual assessment ONLY on clear high vocal excitement or explicit
+        #     emotional inflection (never on calm narration or mere pause length, avoiding generic "いいですね！" spam).
+        _strong_emotions = ("喜び", "高揚", "驚き", "悲しみ", "困惑", "興奮")
         use_empathy_bc = bool(
             can_bc_window
             and st.last_bc_tier != "empathy"
             and (
-                st.last_user_tension != "mid"
-                or (st.last_user_emotion and st.last_user_emotion != "平常")
-                or (len(st.turn_bc_texts) >= 1 and st.turn_silence_frames >= 4)
+                st.last_user_tension == "high"
+                or (st.last_user_emotion and any(em in st.last_user_emotion for em in _strong_emotions))
             )
         )
         chosen_bc_tier = "empathy" if use_empathy_bc else "neutral"
@@ -2121,29 +2126,34 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     onset_tail = onset_clean[-80:]
                     drift_tail = committed_spoken[len(onset_clean) :].strip()[:60]
                     immediate_directive = (
-                        f"方針: ユーザーが反応「{user_reaction}」を言い始めた時点の直前発話は「{onset_tail}」"
+                        f"方針: ユーザーが反応「{user_reaction}」を言い始めた時点の直前発話は「{onset_tail}」まで"
                         f"（※「それ」「いいね」等の指示対象はこちら）。"
-                        f"反応中に続けて流れた「{drift_tail}」や未発話の残り案・次の話題には移らず、"
-                        f"言い始め時点の対象（「{onset_tail}」）を最優先で深掘り・応答すること。"
+                        f"もし「{onset_tail}」にまだ出ていない案や具体名への先走り反応なら、話したふりをせず「まだお話ししていませんよ」等と軽くツッコミを入れてから改めて案内すること。"
+                        f"すでに話した対象への反応なら、反応中に続けて流れた「{drift_tail}」や未発話の残り案には移らず、「{onset_tail}」を最優先で深掘り・応答すること。"
                     )
                 else:
                     spoken_tail = committed_spoken[-80:] if committed_spoken else "（未発話）"
-                    if discarded_remaining:
-                        immediate_directive = (
-                            f"方針: ユーザー反応「{user_reaction}」を最優先し、直前に話した対象（{spoken_tail}）に絞って深掘り・応答する。"
-                            "未発話の残り案や第二案・第三案には進まずスキップすること。"
-                        )
-                    else:
-                        immediate_directive = (
-                            f"方針: ユーザー反応「{user_reaction}」を最優先し、直前に話した対象（{spoken_tail}）に絞って深掘り・応答する。"
-                            "別の案や次の話題には移らず、ユーザーが興味を示した対象だけに応えること。"
-                        )
+                    skip_note = (
+                        "未発話の残り案や第二案・第三案には進まずスキップすること。"
+                        if discarded_remaining
+                        else "別の案や次の話題には移らず、ユーザーが興味を示した対象だけに応えること。"
+                    )
+                    immediate_directive = (
+                        f"方針: 実際に声に出したのは「{spoken_tail}」まで。"
+                        f"ユーザー反応「{user_reaction}」がまだ声に出していない案や具体名への先走り反応なら、"
+                        "話したふりを絶対にせず「まだお話ししていませんよ」等と軽くツッコミを入れてから改めて案内すること。"
+                        f"すでに声に出した内容への反応なら、その対象に絞って深掘り・応答し、{skip_note}"
+                    )
                 with session.state_lock:
+                    if session.closed or session.generation_epoch != epoch:
+                        return
+                    session.current_planned_assistant_text = committed_spoken
                     st_merge.active_reaction_directive = immediate_directive
 
-                # Phase 1: Immediate rollback (`seq_rm`) + 1-clause reaction bridge on Talker (seq_id=0).
-                # Skip audible bridge when listening backchannels are disabled to avoid brief mid-overlap fillers.
-                if self.enable_listening_backchannel:
+                # Phase 1: Optional 1-clause reaction bridge on Talker (seq_id=0) + seq_rm rollback.
+                # Controlled independently by `enable_reaction_bridge` (NOT `enable_listening_backchannel`);
+                # when skipped, Phase 2 (`turn_plan_continue_stream`) performs the seq_rm rollback directly.
+                if self.enable_reaction_bridge:
                     bres = self.kv_client.turn_reaction_bridge(
                         spoken_text=committed_spoken,
                         user_reaction=user_reaction,
@@ -2205,7 +2215,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         if _is_cancelled():
                             return
                         # Stop waiting early if vocal buffer is about to run dry (< 0.25s)
-                        if bridge_text and session.vocal_buffer.buffered_turn_seconds < 0.25:
+                        if session.vocal_buffer.buffered_turn_seconds < 0.25:
                             break
                         replan_done_ev.wait(timeout=0.04)
                     board_out = replan_holder[0] if (replan_holder and replan_holder[0] is not None) else None
@@ -2243,6 +2253,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     bridge_text=bridge_text,
                     plan_directive=plan_directive,
                     unplayed_text=discarded_remaining,
+                    spoken_text=committed_spoken,
                     max_tokens=int(self.config.max_new_tokens),
                     temperature=self.config.llm_temperature,
                     throttle_fn=throttle_fn,
@@ -2887,6 +2898,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.second_clause_min_comma_len = int(d.second_clause_min_comma_len)
         self.tts_max_clause_chars = max(16, int(d.tts_max_clause_chars))
         self.lookahead_throttle_sec = max(0.0, float(getattr(d, "lookahead_throttle_sec", 1.4)))
+        self.enable_listening_backchannel = bool(getattr(d, "enable_listening_backchannel", True))
+        self.enable_reaction_bridge = bool(getattr(d, "enable_reaction_bridge", False))
 
         self.turn_policy.speak_prob_paused_threshold = self.speak_prob_paused_threshold
         self.turn_policy.bc_cooldown_floor_frames = self.bc_cooldown_frames

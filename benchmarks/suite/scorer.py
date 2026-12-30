@@ -88,6 +88,11 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
             r.done_sec >= final_step.end_sec for r in rec.ai_responses
         ):
             ttfa_ms = 0.0
+        elif spec.expect_barge_in == "steer_or_yield" and any(
+            r.done_sec >= final_step.end_sec + 0.5 for r in rec.ai_responses
+        ):
+            # Seamless in-flight STEER continues inside the existing AIResponseRecord without barge-in.
+            ttfa_ms = 0.0
         else:
             missed_turn = True
 

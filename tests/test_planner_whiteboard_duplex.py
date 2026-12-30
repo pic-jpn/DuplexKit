@@ -311,6 +311,7 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
 
         cfg = DuplexKitConfig()
         cfg.thinker.enabled = True
+        cfg.duplex.enable_reaction_bridge = True
         tts = ProceduralFormantTTSBackend(sample_rate=cfg.sample_rate)
         engine = StreamingKVDuplexEngine(config=cfg, tts_backend=tts, kv_brain=brain, enable_split_brain=True)
         try:
@@ -354,6 +355,76 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
                 events.append(session.pending_events.get_nowait())
             tb_events = [e for e in events if e.get("type") == "thought_board" and e["board"].get("board_mode") == "replan"]
             self.assertTrue(tb_events, f"Expected replan thought_board event, got: {events}")
+            session.closed = True
+        finally:
+            if engine.thinker is not None:
+                engine.thinker.close()
+
+    def test_engine_direct_reaction_merge_without_bridge_rolls_back_kv(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver,
+            profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192,
+            n_seq_max=3,
+            enable_think_seq=True,
+            enable_prosody=False,
+        )
+
+        def _fake_think_stream(messages, max_tokens=120, temperature=0.1, enable_thinking=False, think_max_tokens=0):
+            del messages, max_tokens, temperature, enable_thinking, think_max_tokens
+            yield (
+                "[facts] 箱根湯本からロープウェイ\n"
+                "[steer] 案1のモデルコースへ直接合流\n"
+                "[plan]\n"
+                "① 案1紹介 [完了]\n"
+                "② 案2比較 [スキップ]\n"
+                "③ 案1詳細 [前倒し]\n"
+            )
+
+        brain.think_chat_stream = _fake_think_stream  # type: ignore[method-assign]
+
+        cfg = DuplexKitConfig()
+        cfg.thinker.enabled = True
+        # Defaults: listening backchannel ON, overlap reaction bridge OFF
+        tts = ProceduralFormantTTSBackend(sample_rate=cfg.sample_rate)
+        engine = StreamingKVDuplexEngine(config=cfg, tts_backend=tts, kv_brain=brain, enable_split_brain=True)
+        try:
+            self.assertTrue(engine.enable_listening_backchannel)
+            self.assertFalse(engine.enable_reaction_bridge)
+
+            session = engine.start_session(persona_prompt="テストAI")
+            # Simulate an AI turn that generated two clauses in KV so seq_rm rollback is observable
+            driver.set_scripted_replies(["案1は箱根。案2は軽井沢。」"])
+            brain.turn_push_probe(text="おすすめの旅行先を教えて")
+            list(brain.turn_speak_stream(max_tokens=40))
+
+            session.vocal_buffer.start_new_assistant_turn()
+            wav1 = tts.synthesize_clause("案1は箱根。", session.speaker_profile)
+            wav2 = tts.synthesize_clause("案2は軽井沢。", session.speaker_profile)
+            session.vocal_buffer.enqueue_clause_waveform(wav1, text="案1は箱根。")
+            session.vocal_buffer.enqueue_clause_waveform(wav2, text="案2は軽井沢。")
+            session.current_planned_assistant_text = "案1は箱根。案2は軽井沢。"
+
+            seq_rm_before = len(driver._seq_rm_calls)
+            driver.set_scripted_replies(["箱根のモデルコースを詳しくご案内しますね。」"])
+
+            session.generation_epoch += 1
+            ep = session.generation_epoch
+            engine._launch_kv_planner_reaction_merge(
+                session=session,
+                epoch=ep,
+                user_reaction="案1がいいね！",
+                drop_current_clause=False,
+            )
+            session.active_gen_thread.join(timeout=5.0)
+            self.assertGreater(
+                len(driver._seq_rm_calls),
+                seq_rm_before,
+                "Expected seq_rm rollback of unplayed tokens even when reaction bridge is disabled",
+            )
+            self.assertIn("箱根のモデルコース", session.current_planned_assistant_text)
+            self.assertNotIn("案2は軽井沢", session.current_planned_assistant_text)
             session.closed = True
         finally:
             if engine.thinker is not None:
@@ -463,8 +534,9 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
 
     def test_ttfa_fast_commit_prefetch_and_steer_sustained_window(self) -> None:
         policy = TurnPolicy()
-        # 1) sil=0 speculative first-clause prefetch activates when LLM [S] is decisive and MaAI p_fut >= 0.48
-        self.assertTrue(
+        # 1) Never launch blocking GPU prefetch at sil=0 while user is still speaking (avoids starving EoT probes),
+        #    but DO prefetch immediately at sil>=1 once LLM [S] >= 0.35.
+        self.assertFalse(
             policy.should_prefetch_first_clause(
                 voiced_frames=12,
                 silence_frames=0,
@@ -476,16 +548,15 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
                 vap_ready=True,
             )
         )
-        # Should NOT prefetch at sil=0 when MaAI predicts user keeps future floor (vap_p_fut < 0.48)
-        self.assertFalse(
+        self.assertTrue(
             policy.should_prefetch_first_clause(
                 voiced_frames=12,
-                silence_frames=0,
-                p_w=0.04,
-                p_b=0.02,
-                p_s=0.92,
+                silence_frames=1,
+                p_w=0.10,
+                p_b=0.05,
+                p_s=0.40,
                 is_text_only=True,
-                vap_p_fut=0.30,
+                vap_p_fut=0.55,
                 vap_ready=True,
             )
         )
@@ -543,6 +614,88 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         self.assertTrue(res2["ok"])
         self.assertFalse(res2["is_complete"])
         self.assertIn("「竹林の小径」", res2["first_clause"])
+
+    def test_b6_unspoken_reaction_prompt_grounding_and_scorer(self) -> None:
+        from benchmarks.suite.cases import ALL_CASES
+        from benchmarks.suite.scorer import AIResponseRecord, CaseRunRecord, StepTimeline, score_case
+
+        # 1) Verify turn_plan_continue_stream grounds on spoken_text without leaking unplayed_text
+        driver = _FakeKVDriver()
+        captured_prompts: List[str] = []
+        orig_tokenize = driver.tokenize
+
+        def _spy_tokenize(text: str, add_special: bool = False, parse_special: bool = False) -> List[int]:
+            captured_prompts.append(text)
+            return orig_tokenize(text, add_special=add_special, parse_special=parse_special)
+
+        driver.tokenize = _spy_tokenize  # type: ignore[method-assign]
+        brain = StreamingKVBrain(
+            driver=driver,
+            profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192,
+            n_seq_max=2,
+            enable_think_seq=False,
+            enable_prosody=False,
+        )
+        driver.set_scripted_replies(["あ、まだお話ししていませんよ！では案1の箱根からご紹介しますね。」"])
+        list(
+            brain.turn_plan_continue_stream(
+                user_reaction="あ、案1がいいね！",
+                bridge_text="",
+                plan_directive="方針: まだ案1を話していないことを軽く伝えてから案内する",
+                unplayed_text="案1は熱海温泉プランです。",
+                spoken_text="週末の日帰り旅行ですね！",
+                max_tokens=40,
+            )
+        )
+        merged_prompt = "\n".join(captured_prompts)
+        self.assertIn("週末の日帰り旅行ですね！", merged_prompt)
+        self.assertIn("まだお話ししていませんよ", merged_prompt)
+        self.assertNotIn("案1は熱海温泉プランです。", merged_prompt)
+
+        # 2) Verify B6 scorer accepts seamless STEER with pushback and rejects hallucinated continuation
+        b6_spec = next(c for c in ALL_CASES if c.case_id == "B6")
+        steps = [
+            StepTimeline(0, "prompt_three_options_early", "after_idle", 0.3, 6.0),
+            StepTimeline(1, "premature_reaction_before_spoken", "during_ai_speech", 7.8, 9.4),
+        ]
+        rec_pass = CaseRunRecord(
+            case_id="B6",
+            category="B",
+            title=b6_spec.title,
+            eagerness="medium",
+            duration_sec=20.0,
+            steps=steps,
+            ai_responses=[
+                AIResponseRecord(
+                    start_sec=6.8,
+                    done_sec=18.0,
+                    transcript="週末の日帰り旅行ですね！あ、まだお話ししていませんよ！では案1からご紹介しますね。",
+                )
+            ],
+        )
+        sc_pass = score_case(b6_spec, rec_pass)
+        self.assertTrue(sc_pass.passed, f"Expected B6 seamless STEER pushback to PASS, got: {sc_pass.failures}")
+        self.assertEqual(sc_pass.metrics["ttfa_ms"], 0.0)
+
+        rec_hallucinated = CaseRunRecord(
+            case_id="B6",
+            category="B",
+            title=b6_spec.title,
+            eagerness="medium",
+            duration_sec=20.0,
+            steps=steps,
+            ai_responses=[
+                AIResponseRecord(
+                    start_sec=6.8,
+                    done_sec=18.0,
+                    transcript="週末の日帰り旅行ですね！熱海なら温泉と海鮮が最高ですよ。",
+                )
+            ],
+        )
+        sc_fail = score_case(b6_spec, rec_hallucinated)
+        self.assertFalse(sc_fail.passed, "Expected B6 without unspoken pushback keyword to FAIL")
+        self.assertFalse(sc_fail.checks.get("expected_keywords", True))
 
 
 if __name__ == "__main__":
