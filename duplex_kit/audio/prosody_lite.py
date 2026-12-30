@@ -75,6 +75,20 @@ class ProsodySnapshot:
         emo = self.emotion_ja or "平常"
         return f"（感情:{emo} / テンション:{self.tension_ja}）"
 
+    def to_contour_probe_note(self, silence_ms: int = 0) -> str:
+        """
+        Minimal, silence-timer-free paralinguistic contour cue (~3-6 tokens) for `seq_id=0`
+        logit probes in `TEXT_ONLY` mode. Conveys ONLY acoustic contours that raw ASR text
+        drops (active vowel stretch / hesitation or rising question intonation), avoiding
+        explicit silence-duration or sentence-drop strings that could over-trigger `[S]`.
+        """
+        eff_sil_ms = max(int(silence_ms), int(round(self.tail_silence_ms)))
+        if self.vowel_stretch and eff_sil_ms < 200:
+            return "（語尾伸び継続中）"
+        if self.rising_intonation:
+            return "（語尾上昇・疑問調）"
+        return ""
+
     def to_ephemeral_note(
         self,
         silence_ms: int = 0,

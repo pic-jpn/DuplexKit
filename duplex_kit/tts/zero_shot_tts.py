@@ -650,18 +650,21 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
                     return torch.clamp(cached_wav * float(st.gain), -0.98, 0.98)
                 return cached_wav.clone()
 
-        tts_input = _jp_text_to_hira(clean_text) if self.use_pcm_streaming else clean_text
+        is_qwentts_cpp = self.use_pcm_streaming and (eff_voice.lower() == "ai_jp")
+        tts_input = _jp_text_to_hira(clean_text) if is_qwentts_cpp else clean_text
         payload_dict: dict[str, Any] = {
             "input": tts_input,
             "voice": eff_voice,
             "response_format": "wav",
             "seed": eff_seed,
         }
-        if self.use_pcm_streaming:
+        if is_qwentts_cpp:
             payload_dict["max_new_tokens"] = max(24, min(300, len(tts_input) * 4 + 24))
             payload_dict["temperature"] = 0.2
             payload_dict["subtalker_temperature"] = 0.2
             payload_dict["lang"] = "japanese"
+        elif self.use_pcm_streaming:
+            payload_dict["language"] = "ja"
         else:
             if voice_caption:
                 payload_dict["voice_caption"] = voice_caption
@@ -745,17 +748,21 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
                 yield out, True
                 return
 
-        tts_input = _jp_text_to_hira(clean_text)
+        is_qwentts_cpp = eff_voice.lower() == "ai_jp"
+        tts_input = _jp_text_to_hira(clean_text) if is_qwentts_cpp else clean_text
         payload_dict: dict[str, Any] = {
             "input": tts_input,
             "voice": eff_voice,
             "response_format": "pcm",
             "seed": eff_seed,
-            "max_new_tokens": max(24, min(300, len(tts_input) * 4 + 24)),
-            "temperature": 0.2,
-            "subtalker_temperature": 0.2,
-            "lang": "japanese",
         }
+        if is_qwentts_cpp:
+            payload_dict["max_new_tokens"] = max(24, min(300, len(tts_input) * 4 + 24))
+            payload_dict["temperature"] = 0.2
+            payload_dict["subtalker_temperature"] = 0.2
+            payload_dict["lang"] = "japanese"
+        else:
+            payload_dict["language"] = "ja"
         body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
 
         parsed = self._parsed_url
@@ -1508,11 +1515,101 @@ class StreamingVocalCordBuffer:
             return fade_frame, self.spoken_assistant_text
 
 
+class ChibiTTSZeroShotTTSBackend(BaseZeroShotTTSBackend):
+    """
+    In-process CPU TTS backend powered by chibi-tts (4.5M params, 24kHz) + chibi-yomi.
+    Zero GPU contention with ROCm LLM; ~30-40ms full-clause synthesis after warmup.
+    """
+
+    def __init__(
+        self,
+        model_dir: Optional[str] = None,
+        yomi_dir: Optional[str] = None,
+        default_voice: str = "mio",
+        sample_rate: int = 24000,
+    ):
+        super().__init__(sample_rate=sample_rate)
+        import os
+        import chibi_tts
+        from chibi_tts.text import reader as chibi_reader
+
+        local_root = Path(os.environ.get("LOCALAPPDATA", "")) / "DuplexKit" / "chibi-models"
+        m_dir = Path(model_dir) if model_dir and Path(model_dir).exists() else (local_root / "chibi-tts")
+        y_dir = Path(yomi_dir) if yomi_dir and Path(yomi_dir).exists() else (local_root / "chibi-yomi")
+        words_tsv = y_dir / "words.tsv"
+
+        self._chibi_tts = chibi_tts
+        self.default_voice = (default_voice or "mio").strip() or "mio"
+        self._synth_lock = threading.Lock()
+        t0 = time.perf_counter()
+        self._model = chibi_tts.load(str(m_dir))
+        self._yomi = chibi_reader(str(y_dir), str(words_tsv))
+        # Warm up PyTorch / chibi-yomi once at startup so Turn 1 stays ~30-40ms
+        with self._synth_lock:
+            _w, _ = chibi_tts.speak(self._model, self._yomi, "こんにちは。", self.default_voice)
+        print(
+            f"[ChibiTTS] ready & warmed up in {(time.perf_counter()-t0)*1000:.0f}ms "
+            f"(voice={self.default_voice}, model={m_dir}, warm_dur={_w.numel()/24000:.2f}s)",
+            flush=True,
+        )
+
+    def synthesize_clause(
+        self,
+        text: str,
+        speaker: SpeakerProfile,
+        style: Optional[SpeechStyleDirective] = None,
+        num_steps: Optional[int] = None,
+        use_cache: bool = True,
+        background: bool = False,
+        seed_offset: int = 0,
+    ) -> torch.Tensor:
+        del num_steps, background
+        st = style or SpeechStyleDirective()
+        clean_text = (text or "").strip()
+        clean_text = re.sub(r"[、,]{2,}", "、", clean_text)
+        clean_text = re.sub(r"。{2,}", "。", clean_text)
+        if not clean_text:
+            return torch.zeros(1, 1, int(0.08 * self.sample_rate))
+
+        eff_voice = self.default_voice
+        allow_cache = bool(use_cache and seed_offset == 0)
+        cache_k = (f"chibi:{eff_voice}", clean_text, st.style.strip().lower(), round(st.duration_scale, 2), 1)
+        if allow_cache:
+            cached = self._cache_get(cache_k)
+            if cached is not None:
+                return torch.clamp(cached * float(st.gain), -0.98, 0.98) if st.gain != 1.0 else cached.clone()
+
+        with self._synth_lock:
+            wave, _ = self._chibi_tts.speak(self._model, self._yomi, clean_text, eff_voice)
+
+        wav_t = wave.detach().to(torch.float32).cpu().view(1, 1, -1)
+        if self.sample_rate != 24000:
+            wav_t = torch.nn.functional.interpolate(
+                wav_t,
+                size=max(1, int(round(wav_t.shape[-1] * self.sample_rate / 24000.0))),
+                mode="linear",
+                align_corners=False,
+            )
+        norm_wav = self.normalizer.normalize_waveform(wav_t)
+        if allow_cache:
+            self._cache_put(cache_k, norm_wav)
+        if st.gain != 1.0:
+            return torch.clamp(norm_wav * float(st.gain), -0.98, 0.98)
+        return norm_wav.clone()
+
+
 def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
-    """Create the TTS backend from DuplexKitConfig (speech.cpp / qwentts.cpp or mock)."""
+    """Create the TTS backend from DuplexKitConfig (chibi-tts / speech.cpp / qwentts.cpp or mock)."""
     if config.mock:
         return ProceduralFormantTTSBackend(sample_rate=config.sample_rate)
-    model_lc = str(getattr(config.tts, "model", "") or "").lower()
+    model_raw = str(getattr(config.tts, "model", "") or "").strip()
+    model_lc = model_raw.lower()
+    if model_lc.startswith("chibi") or "chibi-tts" in model_lc:
+        return ChibiTTSZeroShotTTSBackend(
+            model_dir=model_raw if Path(model_raw).exists() else None,
+            default_voice=config.speech_cpp_voice or "mio",
+            sample_rate=config.sample_rate,
+        )
     voice_lc = str(config.speech_cpp_voice or "").lower()
     use_pcm = ("qwen" in model_lc) or (voice_lc == "ai_jp")
     return SpeechCppZeroShotTTSBackend(

@@ -565,9 +565,14 @@ class DuplexAPIServer:
                 )
 
             # 3. AI Audio & Transcript deltas -> standard Realtime `response.audio.delta`
-            # Keep streaming inter-clause pause silence frames while the turn is active so the
-            # browser AudioWorklet ring buffer does not underrun and click at clause boundaries.
-            in_active_turn_pause = was_ai_speaking and session.vocal_buffer.is_speaking_turn
+            # Keep streaming inter-clause pause silence frames while the turn is active (including
+            # brief TTS synthesis gaps while `speak_in_flight` is True) so the browser AudioWorklet
+            # ring buffer does not underrun and multi-sentence turns are not split into multiple responses.
+            kv_st = self.engine._get_kv_state(session) if hasattr(self.engine, "_get_kv_state") else None
+            turn_still_generating = session.vocal_buffer.is_speaking_turn or bool(
+                getattr(kv_st, "speak_in_flight", False)
+            )
+            in_active_turn_pause = was_ai_speaking and turn_still_generating
             ai_active = (
                 (not step_res.is_muted)
                 or bool(step_res.text_piece)
@@ -617,7 +622,7 @@ class DuplexAPIServer:
                         }
                     )
                 was_ai_speaking = not step_res.is_backchannel_frame
-            elif was_ai_speaking and not session.vocal_buffer.is_speaking_turn:
+            elif was_ai_speaking and not turn_still_generating:
                 was_ai_speaking = False
                 await _finish_response_if_active()
 

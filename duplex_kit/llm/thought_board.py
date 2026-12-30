@@ -313,6 +313,7 @@ class _ThinkJob:
     ai_response_text: str = ""
     ai_spoken_text: str = ""
     ai_remaining_text: str = ""
+    ai_bridge_text: str = ""
     current_plan: str = ""
     user_reaction: str = ""
     max_tokens: int = 96
@@ -513,8 +514,9 @@ class SplitBrainThinker:
         user_reaction: str,
         ai_spoken: str,
         ai_remaining: str = "",
+        ai_bridge_text: str = "",
         user_transcript: str = "",
-        max_tokens: int = 120,
+        max_tokens: int = 72,
     ) -> Tuple[int, threading.Event, List[Optional[ThoughtBoard]]]:
         """
         Highest-priority in-flight replan triggered when the user reacts during AI speech.
@@ -543,6 +545,7 @@ class SplitBrainThinker:
                 acoustic_hint="AI発話中のユーザー反応",
                 ai_spoken_text=(ai_spoken or "").strip(),
                 ai_remaining_text=(ai_remaining or "").strip(),
+                ai_bridge_text=(ai_bridge_text or "").strip(),
                 current_plan=cur_plan,
                 user_reaction=(user_reaction or "").strip(),
                 max_tokens=int(max_tokens),
@@ -640,19 +643,16 @@ class SplitBrainThinker:
             )
         if job.mode == "replan":
             cur_plan_block = job.current_plan.strip() if job.current_plan.strip() else "（未作成）"
+            bridge_line = f"AIの直後の受け一言（確定済）: {job.ai_bridge_text}\n" if job.ai_bridge_text else ""
             return (
-                f"これまでの確定ボード:\n{ctx}\n\n"
-                f"【現在の進行予定 [plan]】\n{cur_plan_block}\n\n"
-                f"【AIが実際に音声再生済みの内容（ユーザーに聞こえているのはここまでだけ）】\n{job.ai_spoken_text or '（まだ何も再生していない）'}\n"
-                f"【AIが生成済みだが未再生の内容（ユーザーには一切聞こえていない・破棄済み）】\n{job.ai_remaining_text or '（なし）'}\n"
-                f"【AI発話中に入ったユーザーの反応・割り込み】\n{job.user_reaction}\n\n"
-                "重要ルール:\n"
-                "- ユーザーに聞こえているのは「実際に音声再生済みの内容」のみです。もしユーザーが、まだ再生していない項目・案（例: まだ案1を説明していないのに「案1がいいね」と言う等）に反応した場合は、話したふりを絶対にせず「まだお伝えしていないこと」を軽く伝えてから案内する方針にしてください。\n"
-                "- すでに再生済みの内容に対する反応であれば、不要になった予定は [スキップ]、興味・選択を示した項目は [前倒し] にして即座にリプランしてください。\n"
-                "以下の3項目のみを簡潔に出力してください:\n"
-                "[facts] 次の文節で具体的に触れるべき要点・詳細（60文字以内。不要なら NONE）\n"
-                "[steer] 同調またはツッコミの繋ぎ直後に表のTalkerがどう合流すべきか1行方針（45文字以内）\n"
-                "[plan] 更新後の進行予定（各行に [完了] / [スキップ] / [前倒し] / [発話中] / [予定] を付与、2〜4行）"
+                f"現在[plan]: {cur_plan_block}\n"
+                f"再生済み（相手に聞こえた分）: {job.ai_spoken_text or '（まだ何も再生していない）'}\n"
+                f"未再生（聞こえていない・破棄済み）: {job.ai_remaining_text[:80] or '（なし）'}\n"
+                f"ユーザー反応: {job.user_reaction}\n"
+                f"{bridge_line}\n"
+                "AIの受け一言と矛盾しないように、未再生の内容への反応なら今からその内容を改めて案内する方針にし、再生済み内容への反応なら不要項目を[スキップ]・選択項目を[前倒し]にして即座に2項目だけ出力:\n"
+                "[steer] 受け一言の直後に続ける合流方針（35文字以内）\n"
+                "[plan] 更新後の予定（2〜3行、各行に[完了]/[スキップ]/[前倒し]/[予定]）"
             )
         return (
             f"これまでの確定ボード:\n{ctx}\n\n"

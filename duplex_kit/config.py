@@ -179,11 +179,11 @@ class DuplexTuningConfig:
     backchannel_gain: float = 0.72
     backchannel_max_duration_sec: float = 1.65
     backchannel_soft_duck_gain: float = 0.74
-    first_clause_min_comma_len: int = 12
-    second_clause_min_comma_len: int = 22
+    first_clause_min_comma_len: int = 5
+    second_clause_min_comma_len: int = 16
     comma_pause_after_sec: float = 0.06
-    clause_batch_chars: int = 80
-    tts_max_clause_chars: int = 110
+    clause_batch_chars: int = 44
+    tts_max_clause_chars: int = 56
 
     turn_eagerness: str = "medium"  # "low" | "medium" | "high" | "auto"
     chunk_frames: int = 3
@@ -509,24 +509,24 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "description": "OpenAI Realtime compatible turn-taking eagerness: 'low' waits patiently for long monologues, 'medium' is balanced, 'high' responds snappier.",
     },
     {
-        "key": "duplex.speak_prob_threshold",
-        "section": "Duplex & Turn-Taking",
-        "label": "Speak Probability Threshold",
-        "type": "number",
-        "min": 0.2,
-        "max": 0.99,
-        "step": 0.02,
-        "description": "P(S) threshold to start speaking while user is still active. Higher waits longer before replying.",
-    },
-    {
         "key": "duplex.speak_prob_paused_threshold",
         "section": "Duplex & Turn-Taking",
-        "label": "Speak Threshold (On Pause)",
+        "label": "Semantic EoT Threshold P(S)",
         "type": "number",
         "min": 0.2,
         "max": 0.95,
         "step": 0.02,
-        "description": "P(S) threshold to start speaking after a brief silence pause. Lower makes responses snappier.",
+        "description": "Minimum LLM P(S) probability required alongside MaAI VAP (or pause fallback) to start speaking.",
+    },
+    {
+        "key": "duplex.lookahead_throttle_sec",
+        "section": "Duplex & Turn-Taking",
+        "label": "Talker Lookahead Buffer (sec)",
+        "type": "number",
+        "min": 0.4,
+        "max": 4.0,
+        "step": 0.1,
+        "description": "Throttles Talker token generation once TTS playback buffer reaches this duration, minimizing rollback waste and freeing GPU slices for seq_id=2 Planner.",
     },
     {
         "key": "duplex.backchannel_gain",
@@ -556,17 +556,17 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "min": 0.05,
         "max": 0.95,
         "step": 0.05,
-        "description": "Probability threshold on seq_id=1 to HOLD/YIELD when the user speaks during AI output.",
+        "description": "Probability threshold on seq_id=1 to STEER/YIELD when the user speaks during AI output.",
     },
     {
-        "key": "duplex.overlap_max_hold_frames",
+        "key": "duplex.barge_in_provisional_duck_gain",
         "section": "Duplex & Turn-Taking",
-        "label": "Max Overlap Hold (frames)",
-        "type": "integer",
-        "min": 1,
-        "max": 25,
-        "step": 1,
-        "description": "Max 80ms frames to hold AI playback during overlap before yielding cleanly (5 frames = 400ms).",
+        "label": "Overlap Soft-Duck Gain",
+        "type": "number",
+        "min": 0.25,
+        "max": 0.90,
+        "step": 0.05,
+        "description": "Volume multiplier applied smoothly to AI speech while listening to overlapping user reactions before STEER/YIELD resolves.",
     },
 ]
 

@@ -12,6 +12,7 @@ import unittest
 
 import torch
 
+from duplex_kit.audio.prosody_lite import ProsodySnapshot
 from duplex_kit.config import DuplexKitConfig
 from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, KVModelCapabilities
 from duplex_kit.llm.kv_profiles import resolve_model_profile
@@ -22,7 +23,8 @@ from duplex_kit.llm.thought_board import (
     ThoughtBoard,
     parse_thought_board,
 )
-from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine
+from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine, _StreamingKVState
+from duplex_kit.runtime.turn_policy import TurnPolicy, TurnProbeInput
 from duplex_kit.tts.zero_shot_tts import ProceduralFormantTTSBackend
 
 
@@ -289,8 +291,13 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
             enable_think_seq=True,
             enable_prosody=False,
         )
+        replan_prompts: List[str] = []
+
         # Override think_chat_stream on brain for deterministic Planner replan
         def _fake_think_stream(messages, max_tokens=120, temperature=0.1, enable_thinking=False, think_max_tokens=0):
+            for m in messages:
+                if m.get("role") == "user":
+                    replan_prompts.append(str(m.get("content", "")))
             yield (
                 "[facts] 箱根湯本からロープウェイ\n"
                 "[steer] 案1のモデルコースへ合流\n"
@@ -314,13 +321,13 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
                     "では箱根のモデルコースをご案内しますね。」",
                 ]
             )
-            # Seed vocal buffer with 2 clauses: clause 1 playing, clause 2 unplayed
+            # Seed vocal buffer with 2 short clauses: clause 1 playing (< 18 frames), clause 2 unplayed
             session.vocal_buffer.start_new_assistant_turn()
-            wav1 = tts.synthesize_clause("案1は箱根です。", session.speaker_profile)
-            wav2 = tts.synthesize_clause("案2は軽井沢です。", session.speaker_profile)
-            session.vocal_buffer.enqueue_clause_waveform(wav1, text="案1は箱根です。")
-            session.vocal_buffer.enqueue_clause_waveform(wav2, text="案2は軽井沢です。")
-            session.current_planned_assistant_text = "案1は箱根です。案2は軽井沢です。"
+            wav1 = tts.synthesize_clause("案1は箱根。", session.speaker_profile)
+            wav2 = tts.synthesize_clause("案2は軽井沢。", session.speaker_profile)
+            session.vocal_buffer.enqueue_clause_waveform(wav1, text="案1は箱根。")
+            session.vocal_buffer.enqueue_clause_waveform(wav2, text="案2は軽井沢。")
+            session.current_planned_assistant_text = "案1は箱根。案2は軽井沢。"
 
             # Trigger 2-phase planner reaction merge
             session.generation_epoch += 1
@@ -335,6 +342,11 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
             self.assertIn("案1ですね！", session.current_planned_assistant_text)
             self.assertIn("箱根のモデルコース", session.current_planned_assistant_text)
             self.assertNotIn("案2は軽井沢", session.current_planned_assistant_text)
+            # Verify replan received bridge_text and zero overlap between played & unplayed
+            self.assertTrue(replan_prompts)
+            self.assertIn("AIの直後の受け一言（確定済）: 案1ですね！", replan_prompts[-1])
+            self.assertIn("再生済み（相手に聞こえた分）: 案1は箱根。", replan_prompts[-1])
+            self.assertNotIn("未再生（聞こえていない・破棄済み）: 案1は箱根。", replan_prompts[-1])
 
             # Drain events and verify thought_board replan was emitted
             events = []
@@ -346,6 +358,191 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         finally:
             if engine.thinker is not None:
                 engine.thinker.close()
+
+    def test_unspoken_yield_never_pollutes_kv_or_clobbers_prior_turn(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver,
+            profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192,
+            n_seq_max=2,
+            enable_think_seq=False,
+            enable_prosody=False,
+            asr_transcribe_fn=lambda pcm, sr: "",
+        )
+        # Complete Turn 1 cleanly
+        driver.set_scripted_replies(["こんにちは！今日はどんなご用件ですか？」"])
+        brain.turn_push_probe(text="こんにちは")
+        list(brain.turn_speak_stream(max_tokens=40))
+        self.assertEqual(len(brain.turn_history), 1)
+        self.assertEqual(brain.turn_history[0], ("こんにちは", "こんにちは！今日はどんなご用件ですか？"))
+
+        # Start Turn 2, abort mid-flight with spoken_text="" (0 chars played aloud)
+        driver.set_scripted_replies(["まだ再生されていない長い応答です。」"])
+        brain.turn_push_probe(text="長い話をします")
+        gen = brain.turn_speak_stream(max_tokens=40)
+        next(gen)  # Emit 1st token into KV, but user interrupts before speaker plays anything
+        driver._decoded_texts.clear()
+        brain.turn_sync_interrupt(action="YIELD", spoken_text="")
+        try:
+            list(gen)
+        except Exception:
+            pass
+
+        # Turn 1 must remain intact, no lone "…" may exist in turn_history or decoded KV!
+        self.assertEqual(len(brain.turn_history), 1)
+        self.assertEqual(brain.turn_history[0], ("こんにちは", "こんにちは！今日はどんなご用件ですか？"))
+        decoded_joined = "".join(txt for _, _, txt in driver._decoded_texts)
+        self.assertNotIn("「…」", decoded_joined)
+        self.assertIn("[I]", decoded_joined)
+
+    def test_two_tier_bc_rotation_and_opener_dedup(self) -> None:
+        st = _StreamingKVState(persona_neutral_bcs=["はい", "ええ", "なるほど"])
+        b1 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
+        st.session_recent_bcs.append(b1)
+        b2 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
+        self.assertNotEqual(b1, b2)
+
+        # Opener deduplication when listening backchannel was "いいですね" or "わあ、いいですね"
+        stripped = StreamingKVDuplexEngine._strip_duplicate_bc_opener(
+            "わあ、いいですね！星空の感動が目に浮かびます。",
+            ["いいですね"],
+        )
+        self.assertEqual(stripped, "星空の感動が目に浮かびます。")
+        self.assertTrue(StreamingKVDuplexEngine._is_duplicate_bc_phrase("わあ、いいですね！", ["いいですね"]))
+        self.assertFalse(StreamingKVDuplexEngine._is_duplicate_bc_phrase("東京が日本の首都です。", ["いいですね"]))
+
+    def test_prosody_contour_note_and_long_monologue_floor_holding(self) -> None:
+        snap_stretch = ProsodySnapshot(vowel_stretch=True, tail_silence_ms=40.0)
+        self.assertEqual(snap_stretch.to_contour_probe_note(silence_ms=80), "（語尾伸び継続中）")
+        snap_q = ProsodySnapshot(rising_intonation=True)
+        self.assertEqual(snap_q.to_contour_probe_note(silence_ms=160), "（語尾上昇・疑問調）")
+
+        policy = TurnPolicy()
+        # During a >8s monologue (voiced_frames=120), a 2-frame (160ms) inter-sentence breath must WAIT
+        d_breath = policy.decide_listening_turn(
+            TurnProbeInput(
+                p_w=0.25,
+                p_b=0.10,
+                p_s=0.65,
+                p_i=0.0,
+                vap_p_now=0.60,
+                vap_ready=True,
+                voiced_frames=120,
+                silence_frames=2,
+                turn_age_frames=150,
+                has_asr_text=True,
+                has_fresh_bc_segment=True,
+                bc_count=1,
+                frames_since_last_bc=40,
+            ),
+            eagerness="low",
+        )
+        self.assertEqual(d_breath.action, "WAIT")
+
+        # Once the speaker genuinely pauses at the end of the story (silence_frames=16), SPEAK fires
+        d_end = policy.decide_listening_turn(
+            TurnProbeInput(
+                p_w=0.15,
+                p_b=0.05,
+                p_s=0.80,
+                p_i=0.0,
+                vap_p_now=0.65,
+                vap_ready=True,
+                voiced_frames=120,
+                silence_frames=16,
+                turn_age_frames=160,
+                has_asr_text=True,
+                has_fresh_bc_segment=True,
+                bc_count=1,
+                frames_since_last_bc=50,
+            ),
+            eagerness="low",
+        )
+        self.assertEqual(d_end.action, "SPEAK")
+
+    def test_ttfa_fast_commit_prefetch_and_steer_sustained_window(self) -> None:
+        policy = TurnPolicy()
+        # 1) sil=0 speculative first-clause prefetch activates when LLM [S] is decisive and MaAI p_fut >= 0.48
+        self.assertTrue(
+            policy.should_prefetch_first_clause(
+                voiced_frames=12,
+                silence_frames=0,
+                p_w=0.04,
+                p_b=0.02,
+                p_s=0.92,
+                is_text_only=True,
+                vap_p_fut=0.55,
+                vap_ready=True,
+            )
+        )
+        # Should NOT prefetch at sil=0 when MaAI predicts user keeps future floor (vap_p_fut < 0.48)
+        self.assertFalse(
+            policy.should_prefetch_first_clause(
+                voiced_frames=12,
+                silence_frames=0,
+                p_w=0.04,
+                p_b=0.02,
+                p_s=0.92,
+                is_text_only=True,
+                vap_p_fut=0.30,
+                vap_ready=True,
+            )
+        )
+
+        # 2) Stage 1a-fast commits at sil=2 when p_s>=0.92, p_w<=0.04, vap_p_fut>=0.72 even before vap_p_now crosses thr
+        d_fast = policy.decide_listening_turn(
+            TurnProbeInput(
+                p_w=0.02,
+                p_b=0.01,
+                p_s=0.96,
+                p_i=0.01,
+                vap_p_now=0.32,
+                vap_p_fut=0.78,
+                vap_ready=True,
+                voiced_frames=18,
+                silence_frames=2,
+                turn_age_frames=22,
+                has_asr_text=True,
+                has_fresh_bc_segment=False,
+                bc_count=0,
+                frames_since_last_bc=99,
+            ),
+            eagerness="medium",
+        )
+        self.assertEqual(d_fast.action, "SPEAK")
+        self.assertEqual(d_fast.reason, "maai_fut_and_decisive_llm")
+
+        # 3) STEER overlap must not prematurely force YIELD at 18-30 frames (~1.4-2.4s)
+        self.assertFalse(policy.should_sustained_speech_yield(overlap_voiced_frames=25, last_action="STEER"))
+        self.assertTrue(policy.should_sustained_speech_yield(overlap_voiced_frames=46, last_action="STEER"))
+        self.assertTrue(policy.should_sustained_speech_yield(overlap_voiced_frames=18, last_action="HOLD"))
+
+    def test_prefetch_nested_quotes_do_not_mark_complete(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver,
+            profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192,
+            n_seq_max=2,
+            enable_think_seq=False,
+            enable_prosody=False,
+        )
+        brain.turn_audio_open = True
+        brain.pos0_turn_start = brain.pos0
+        # Inner 「竹林の小径」 must NOT terminate the turn with is_complete=True!
+        driver.set_scripted_replies(["京都なら、まずは嵐山の「竹林の小径」がおすすめです。」"])
+        res = brain.turn_prefetch_first_clause()
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["is_complete"])
+        self.assertIn("「竹林の小径」", res["first_clause"])
+
+        # Even if inner quote comes BEFORE the first comma/period, is_complete must stay False
+        driver.set_scripted_replies(["嵐山の「竹林の小径」がおすすめです。」"])
+        res2 = brain.turn_prefetch_first_clause()
+        self.assertTrue(res2["ok"])
+        self.assertFalse(res2["is_complete"])
+        self.assertIn("「竹林の小径」", res2["first_clause"])
 
 
 if __name__ == "__main__":
