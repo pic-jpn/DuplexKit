@@ -63,6 +63,7 @@ class UIConfig:
 @dataclass
 class LLMConfig:
     model_path: str = ""
+    mmproj_path: str = ""
     llama_dir: str = ""
     rocm_bin: str = ""
     profile: str = "auto"
@@ -70,6 +71,14 @@ class LLMConfig:
     n_gpu_layers: int = -1
     temperature: float = 0.4
     max_new_tokens: int = 640
+
+    def resolved_mmproj_path(self) -> str:
+        env = os.environ.get("DUPLEX_MMPROJ_PATH", "").strip()
+        if env:
+            return _resolve_path(env)
+        if self.mmproj_path:
+            return _resolve_path(self.mmproj_path)
+        return ""
 
     def resolved_model_path(self) -> str:
         env = os.environ.get("DUPLEX_MODEL_PATH", "").strip()
@@ -179,11 +188,11 @@ class DuplexTuningConfig:
     backchannel_gain: float = 0.72
     backchannel_max_duration_sec: float = 1.65
     backchannel_soft_duck_gain: float = 0.74
-    first_clause_min_comma_len: int = 12
-    second_clause_min_comma_len: int = 22
+    first_clause_min_comma_len: int = 5
+    second_clause_min_comma_len: int = 10
     comma_pause_after_sec: float = 0.06
-    clause_batch_chars: int = 80
-    tts_max_clause_chars: int = 110
+    clause_batch_chars: int = 24
+    tts_max_clause_chars: int = 44
 
     turn_eagerness: str = "medium"  # "low" | "medium" | "high" | "auto"
     chunk_frames: int = 3
@@ -200,6 +209,9 @@ class DuplexTuningConfig:
     overlap_yield_voiced_frames: int = 6
     mic_target_rms: float = 0.075
     mic_max_gain: float = 1.8
+    lookahead_throttle_sec: float = 3.5
+    enable_listening_backchannel: bool = True
+    enable_reaction_bridge: bool = False
 
 
 @dataclass
@@ -508,24 +520,38 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "description": "OpenAI Realtime compatible turn-taking eagerness: 'low' waits patiently for long monologues, 'medium' is balanced, 'high' responds snappier.",
     },
     {
-        "key": "duplex.speak_prob_threshold",
-        "section": "Duplex & Turn-Taking",
-        "label": "Speak Probability Threshold",
-        "type": "number",
-        "min": 0.2,
-        "max": 0.99,
-        "step": 0.02,
-        "description": "P(S) threshold to start speaking while user is still active. Higher waits longer before replying.",
-    },
-    {
         "key": "duplex.speak_prob_paused_threshold",
         "section": "Duplex & Turn-Taking",
-        "label": "Speak Threshold (On Pause)",
+        "label": "Semantic EoT Threshold P(S)",
         "type": "number",
         "min": 0.2,
         "max": 0.95,
         "step": 0.02,
-        "description": "P(S) threshold to start speaking after a brief silence pause. Lower makes responses snappier.",
+        "description": "Minimum LLM P(S) probability required alongside MaAI VAP (or pause fallback) to start speaking.",
+    },
+    {
+        "key": "duplex.lookahead_throttle_sec",
+        "section": "Duplex & Turn-Taking",
+        "label": "Talker Lookahead Buffer (sec)",
+        "type": "number",
+        "min": 0.4,
+        "max": 6.0,
+        "step": 0.1,
+        "description": "Throttles Talker token generation once TTS playback buffer reaches this duration, minimizing rollback waste and freeing GPU slices for seq_id=2 Planner.",
+    },
+    {
+        "key": "duplex.enable_listening_backchannel",
+        "section": "Duplex & Turn-Taking",
+        "label": "Enable Listening Backchannels",
+        "type": "boolean",
+        "description": "Allow short non-intrusive backchannels (e.g. 'はい', 'ええ') during natural breath pauses while the user is speaking.",
+    },
+    {
+        "key": "duplex.enable_reaction_bridge",
+        "section": "Duplex & Turn-Taking",
+        "label": "Enable Overlap Reaction Bridge",
+        "type": "boolean",
+        "description": "Emit a separate 1-clause acknowledgement bridge before Planner replanning on STEER overlaps (disable to merge directly into Phase 2).",
     },
     {
         "key": "duplex.backchannel_gain",
@@ -555,17 +581,17 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "min": 0.05,
         "max": 0.95,
         "step": 0.05,
-        "description": "Probability threshold on seq_id=1 to HOLD/YIELD when the user speaks during AI output.",
+        "description": "Probability threshold on seq_id=1 to STEER/YIELD when the user speaks during AI output.",
     },
     {
-        "key": "duplex.overlap_max_hold_frames",
+        "key": "duplex.barge_in_provisional_duck_gain",
         "section": "Duplex & Turn-Taking",
-        "label": "Max Overlap Hold (frames)",
-        "type": "integer",
-        "min": 1,
-        "max": 25,
-        "step": 1,
-        "description": "Max 80ms frames to hold AI playback during overlap before yielding cleanly (5 frames = 400ms).",
+        "label": "Overlap Soft-Duck Gain",
+        "type": "number",
+        "min": 0.25,
+        "max": 0.90,
+        "step": 0.05,
+        "description": "Volume multiplier applied smoothly to AI speech while listening to overlapping user reactions before STEER/YIELD resolves.",
     },
 ]
 
@@ -616,6 +642,204 @@ def apply_runtime_config_updates(cfg: DuplexKitConfig, updates: Dict[str, Any]) 
         setattr(sec_obj, attr_name, val)
         applied.append(key)
     return applied
+
+
+# ---------------------------------------------------------------------------
+# Recommended Model Presets (Gemma 4 12B Q4_K_M / Gemma 4 E4B Q4_K_M TextKV & Audio KV)
+# ---------------------------------------------------------------------------
+MODEL_PRESETS: List[Dict[str, Any]] = [
+    {
+        "id": "gemma4_12b_q4",
+        "label": "Gemma 4 12B (Q4_K_M · TextKV) — 高精度・標準推奨",
+        "description": "標準推奨構成（モデル 6.6GB / ASR経由TextKV・応答品質＆記憶精度重視）",
+        "model_filename": "gemma-4-12b-it-Q4_K_M.gguf",
+        "mmproj_filename": "",
+        "input_mode": "text_only",
+        "values": {
+            "llm.temperature": 0.4,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.75,
+            "duplex.speak_prob_paused_threshold": 0.52,
+            "duplex.overlap_int_threshold": 0.6,
+            "duplex.lookahead_throttle_sec": 3.5,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+    {
+        "id": "gemma4_e4b_q4",
+        "label": "Gemma 4 E4B (Q4_K_M · TextKV) — 省VRAM・高速推奨",
+        "description": "省VRAM構成（ROCm0 約4.0GiB / ASR経由TextKV・低TTFA）",
+        "model_filename": "gemma4-e4b-q4_k_m.gguf",
+        "mmproj_filename": "",
+        "input_mode": "text_only",
+        "values": {
+            "llm.temperature": 0.3,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.85,
+            "duplex.speak_prob_paused_threshold": 0.65,
+            "duplex.overlap_int_threshold": 0.30,
+            "duplex.lookahead_throttle_sec": 2.0,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system_e4b.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+    {
+        "id": "gemma4_e4b_q4_audio_kv",
+        "label": "Gemma 4 E4B (Q4_K_M · Streaming Audio KV) — ネイティブ音声直入力",
+        "description": "ネイティブ音声KV構成（ROCm0 約4.7GiB / ASR不要・抑揚認識で早出しゼロ）",
+        "model_filename": "gemma4-e4b-q4_k_m.gguf",
+        "mmproj_filename": "mmproj-gemma-4-E4B-it-Q8_0.gguf",
+        "input_mode": "audio_stream",
+        "values": {
+            "llm.temperature": 0.3,
+            "llm.max_new_tokens": 640,
+            "thinker.enabled": True,
+            "thinker.enable_thinking": True,
+            "thinker.provisional_think_tokens": 72,
+            "thinker.committed_think_tokens": 128,
+            "duplex.turn_eagerness": "medium",
+            "duplex.speak_prob_threshold": 0.70,
+            "duplex.speak_prob_paused_threshold": 0.45,
+            "duplex.overlap_int_threshold": 0.12,
+            "duplex.lookahead_throttle_sec": 2.0,
+            "duplex.bc_cooldown_frames": 25,
+            "duplex.tts_max_clause_chars": 44,
+            "duplex.barge_in_provisional_duck_gain": 0.55,
+            "prompts.foreground_system": "prompts/foreground_system_e4b.txt",
+            "prompts.thinker_system": "prompts/thinker_system.txt",
+        },
+    },
+]
+
+
+def _resolve_preset_model_path(filename: str) -> Path:
+    return _default_data_dir() / "models" / filename
+
+
+def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
+    """Return all recommended model presets with local availability."""
+    out: List[Dict[str, Any]] = []
+    for preset in MODEL_PRESETS:
+        p = _resolve_preset_model_path(preset["model_filename"])
+        mm_fname = str(preset.get("mmproj_filename") or "")
+        mm_path = _resolve_preset_model_path(mm_fname) if mm_fname else None
+        avail = p.is_file() and (mm_path is None or mm_path.is_file())
+        out.append(
+            {
+                "id": preset["id"],
+                "label": preset["label"],
+                "description": preset["description"],
+                "model_filename": preset["model_filename"],
+                "model_path": str(p),
+                "mmproj_filename": mm_fname,
+                "mmproj_path": str(mm_path) if mm_path is not None else "",
+                "input_mode": preset.get("input_mode", "text_only"),
+                "available": avail,
+                "values": dict(preset["values"]),
+            }
+        )
+    return out
+
+
+def detect_active_model_preset(cfg: DuplexKitConfig, active_model_id: str = "") -> str:
+    """Detect which recommended preset matches the currently loaded model + mmproj mode."""
+    candidates = [
+        Path(cfg.llm.resolved_model_path()).name.lower(),
+        Path(cfg.llm.resolved_model_path()).stem.lower(),
+        (active_model_id or "").strip().lower(),
+    ]
+    active_mmproj = bool(cfg.llm.resolved_mmproj_path())
+    for preset in MODEL_PRESETS:
+        fname = preset["model_filename"].lower()
+        fstem = Path(fname).stem.lower()
+        wants_mmproj = bool(preset.get("mmproj_filename"))
+        if wants_mmproj == active_mmproj and any(c in (fname, fstem) for c in candidates if c):
+            return preset["id"]
+    return "custom"
+
+
+def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
+    """Apply a recommended model preset (model path + mmproj + prompts + runtime tuning) to `cfg`."""
+    target = next((p for p in MODEL_PRESETS if p["id"] == preset_id), None)
+    if target is None:
+        valid = [p["id"] for p in MODEL_PRESETS]
+        raise ValueError(f"Unknown model preset {preset_id!r}; expected one of {valid}")
+
+    model_path = _resolve_preset_model_path(target["model_filename"])
+    if not cfg.mock and not model_path.is_file():
+        raise FileNotFoundError(
+            f"Model file for preset '{preset_id}' not found: {model_path}"
+        )
+
+    mm_fname = str(target.get("mmproj_filename") or "")
+    mm_path_str = ""
+    if mm_fname:
+        mm_path = _resolve_preset_model_path(mm_fname)
+        if not cfg.mock and not mm_path.is_file():
+            raise FileNotFoundError(
+                f"mmproj file for preset '{preset_id}' not found: {mm_path}"
+            )
+        mm_path_str = str(mm_path)
+
+    prev_model_path = cfg.llm.resolved_model_path()
+    prev_mmproj_path = cfg.llm.resolved_mmproj_path()
+    prev_fg_prompt = cfg.prompts.foreground_system
+    prev_th_prompt = cfg.prompts.thinker_system
+
+    cfg.llm.model_path = str(model_path)
+    cfg.llm.mmproj_path = mm_path_str
+
+    values = dict(target["values"])
+    runtime_updates = {k: v for k, v in values.items() if not k.startswith("prompts.")}
+    applied = apply_runtime_config_updates(cfg, runtime_updates)
+
+    # Also apply non-schema duplex/prompt fields explicitly
+    if "duplex.speak_prob_threshold" in values:
+        cfg.duplex.speak_prob_threshold = float(values["duplex.speak_prob_threshold"])
+        if "duplex.speak_prob_threshold" not in applied:
+            applied.append("duplex.speak_prob_threshold")
+    if "prompts.foreground_system" in values:
+        cfg.prompts.foreground_system = str(values["prompts.foreground_system"])
+        applied.append("prompts.foreground_system")
+    if "prompts.thinker_system" in values:
+        cfg.prompts.thinker_system = str(values["prompts.thinker_system"])
+        applied.append("prompts.thinker_system")
+
+    model_changed = os.path.normcase(os.path.abspath(prev_model_path)) != os.path.normcase(
+        os.path.abspath(str(model_path))
+    )
+    prev_mm_norm = os.path.normcase(os.path.abspath(prev_mmproj_path)) if prev_mmproj_path else ""
+    new_mm_norm = os.path.normcase(os.path.abspath(mm_path_str)) if mm_path_str else ""
+    mmproj_changed = prev_mm_norm != new_mm_norm
+    prompt_changed = (
+        prev_fg_prompt != cfg.prompts.foreground_system
+        or prev_th_prompt != cfg.prompts.thinker_system
+    )
+    return {
+        "preset_id": preset_id,
+        "model_path": str(model_path),
+        "mmproj_path": mm_path_str,
+        "applied": applied,
+        "model_changed": bool(model_changed or mmproj_changed),
+        "prompt_changed": prompt_changed,
+    }
 
 
 def _toml_literal(val: Any) -> str:

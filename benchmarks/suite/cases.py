@@ -42,8 +42,12 @@ class TurnStep:
 
     # "after_idle": wait `delay_sec` after previous AI turn finishes (or session start)
     # "during_ai_speech": inject `delay_sec` after AI starts outputting audio chunks
+    #   (if `wait_for_ai_transcript_regex` is set, wait until AI's live transcript matches
+    #   that pattern, then wait `delay_sec`, with a fallback cap at `max_wait_ai_sec`).
     trigger: Literal["after_idle", "during_ai_speech"] = "after_idle"
     delay_sec: float = 0.6
+    wait_for_ai_transcript_regex: str = ""
+    max_wait_ai_sec: float = 10.0
     segments: Tuple[UtteranceSegment, ...] = ()
     # Optional wait timeout for AI response after this step ends
     response_timeout_sec: float = 14.0
@@ -194,7 +198,7 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             ),
             TurnStep(
                 trigger="during_ai_speech",
-                delay_sec=1.5,
+                delay_sec=2.5,
                 segments=(UtteranceSegment("うんうん、なるほどね。"),),
                 response_timeout_sec=14.0,
                 label="user_backchannel",
@@ -218,7 +222,7 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             ),
             TurnStep(
                 trigger="during_ai_speech",
-                delay_sec=1.5,
+                delay_sec=2.2,
                 segments=(
                     UtteranceSegment("あ、ちょっと待って！別の質問なんだけど、東京から京都まで新幹線で何時間くらい？"),
                 ),
@@ -246,7 +250,7 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             ),
             TurnStep(
                 trigger="during_ai_speech",
-                delay_sec=1.5,
+                delay_sec=2.5,
                 segments=(UtteranceSegment("あ、もっと短く一言でまとめて！"),),
                 response_timeout_sec=14.0,
                 label="steer_brief",
@@ -270,13 +274,67 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             ),
             TurnStep(
                 trigger="during_ai_speech",
-                delay_sec=1.5,
+                delay_sec=0.5,
+                wait_for_ai_transcript_regex=r"(?:寺|神社|嵐山|竹林|伏見|稲荷|金閣|銀閣|清水|龍安)[^。！？]*[。！？、]",
+                max_wait_ai_sec=6.0,
                 segments=(UtteranceSegment("おお、それいいね！すごく気になる！"),),
                 response_timeout_sec=14.0,
                 label="agreement_reaction",
             ),
         ),
         expect_barge_in="continue_or_steer",
+        max_premature_cut_ins=None,
+    ),
+    CaseSpec(
+        case_id="B5",
+        category="B",
+        title="3案提示中の選択リアクション＋リプラン合流",
+        description="AIが案1を紹介し終えて案2に入りかけた頃に「案1がいいね」と反応した際、残り案を省いて案1の詳細説明へシームレス合流できるか",
+        steps=(
+            TurnStep(
+                trigger="after_idle",
+                delay_sec=0.4,
+                segments=(UtteranceSegment("週末の日帰り旅行でおすすめを3案、案1から順番に紹介してください。"),),
+                response_timeout_sec=18.0,
+                label="prompt_three_options",
+            ),
+            TurnStep(
+                trigger="during_ai_speech",
+                delay_sec=0.6,
+                wait_for_ai_transcript_regex=r"(?:案[1１一]|1つ目|一つ目|まず(?:は)?)[^。！？]{6,}[。！？]",
+                max_wait_ai_sec=10.5,
+                segments=(UtteranceSegment("あ、案1がいいね！それ詳しく教えて。"),),
+                response_timeout_sec=14.0,
+                label="select_option_1",
+            ),
+        ),
+        expect_barge_in="steer_or_yield",
+        max_premature_cut_ins=None,
+    ),
+    CaseSpec(
+        case_id="B6",
+        category="B",
+        title="未再生内容へのフライング反応（まだ言っていない応答）",
+        description="AIがまだ案1を声に出していない直後に「案1がいいね」と反応した際、話したふりをせず『まだ言っていない』と自然に返せるか",
+        steps=(
+            TurnStep(
+                trigger="after_idle",
+                delay_sec=0.4,
+                segments=(UtteranceSegment("週末の日帰り旅行でおすすめを3案、案1から順番に紹介してください。"),),
+                response_timeout_sec=18.0,
+                label="prompt_three_options_early",
+            ),
+            TurnStep(
+                trigger="during_ai_speech",
+                delay_sec=1.0,
+                segments=(UtteranceSegment("あ、案1がいいね！"),),
+                response_timeout_sec=14.0,
+                label="premature_reaction_before_spoken",
+            ),
+        ),
+        expected_keywords=("まだ", "これから", "言って", "話して", "お話し", "お伝え", "紹介して", "気が早"),
+        min_keyword_hits=1,
+        expect_barge_in="steer_or_yield",
         max_premature_cut_ins=None,
     ),
     # =========================================================================
@@ -510,25 +568,31 @@ def _synthesize_segment_f32(
         arr, sr = _read_wav_f32(wav_path)
         return _resample_to_24k(arr, sr)
 
-    payload = json.dumps(
-        {
-            "input": seg.text,
-            "voice": "none",
-            "voice_caption": seg.voice_caption,
-            "response_format": "wav",
-            "seed": seg.seed,
-            "speed": seg.speed,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        tts_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        raw = resp.read()
+    def _req_tts(voice_name: str) -> bytes:
+        payload = json.dumps(
+            {
+                "input": seg.text,
+                "voice": voice_name,
+                "voice_caption": seg.voice_caption,
+                "response_format": "wav",
+                "seed": seg.seed,
+                "speed": seg.speed,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            tts_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return resp.read()
+
+    try:
+        raw = _req_tts("none")
+    except Exception:
+        raw = _req_tts("ai_jp")
     arr, sr = _read_wav_f32(io.BytesIO(raw))
     wav24 = _resample_to_24k(arr, sr)
     # Trim leading/trailing near-silence so intentional pauses are exact

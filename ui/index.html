@@ -116,6 +116,28 @@
           </label>
         </section>
 
+        <!-- Recommended LLM Model Preset Switcher -->
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h3>LLM Model &amp; Recommended Preset</h3>
+              <small class="muted" id="modelPresetDesc">Connect to the API server to load recommended presets...</small>
+            </div>
+            <div class="config-actions">
+              <span class="saved-hint" id="modelPresetHint"></span>
+              <button id="btnApplyModelPreset" class="btn btn-small btn-outline" type="button">Apply Preset</button>
+              <button id="btnSaveModelPreset" class="btn btn-small btn-primary" type="button">Apply &amp; Save config.toml</button>
+            </div>
+          </div>
+          <label class="field">
+            <span>Recommended Model Preset</span>
+            <select id="modelPresetSelect">
+              <option value="">Loading presets...</option>
+            </select>
+            <small id="modelPresetPathHint" class="muted mono"></small>
+          </label>
+        </section>
+
         <!-- Runtime Engine & Duplex Configuration Table -->
         <section class="card config-editor-card">
           <div class="card-header">
@@ -242,6 +264,7 @@
           </div>
           <div class="tb-grid">
             <div class="tb-row"><span class="tb-key">[intent]</span><span id="tbIntent" class="tb-val">Waiting...</span></div>
+            <div class="tb-row"><span class="tb-key">[plan]</span><span id="tbPlan" class="tb-val tb-plan">NONE</span></div>
             <div class="tb-row"><span class="tb-key">[steer]</span><span id="tbSteer" class="tb-val tb-steer">NONE</span></div>
             <div class="tb-row"><span class="tb-key">[summary]</span><span id="tbSummary" class="tb-val tb-summary">-</span></div>
           </div>

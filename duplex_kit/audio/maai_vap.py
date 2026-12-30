@@ -106,15 +106,23 @@ class MaAIVAPDetector:
             except Exception as exc:
                 print(f"[MaAIVAP] step warning: {exc}", flush=True)
 
-    def push_frame_24k(self, user_24k: np.ndarray) -> None:
+    def push_frame_24k(self, user_24k: np.ndarray, ai_24k: Optional[np.ndarray] = None) -> None:
         if not self.available or self._stop_event.is_set():
             return
         x1 = _resample_24k_to_16k(user_24k)
         if x1.size == 0:
             return
-        # Feed user-only audio (ch2=silence) so AI backchannels/speech never
-        # cause MaAI to falsely predict a turn shift back to AI.
-        x2 = np.zeros_like(x1)
+        if ai_24k is not None:
+            x2_raw = _resample_24k_to_16k(ai_24k)
+            if x2_raw.size == x1.size:
+                x2 = x2_raw
+            elif x2_raw.size > x1.size:
+                x2 = x2_raw[: x1.size]
+            else:
+                x2 = np.pad(x2_raw, (0, x1.size - x2_raw.size)).astype(np.float32, copy=False)
+        else:
+            # Default: feed ch2=silence so AI backchannels/playback do not bias p_now[1]
+            x2 = np.zeros_like(x1)
         try:
             self._queue.put_nowait((x1, x2))
         except queue.Full:

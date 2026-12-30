@@ -931,6 +931,16 @@ input[type="file"] {
   font-weight: 500;
 }
 
+.tb-plan {
+  white-space: pre-line;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.tb-badge.replan {
+  color: #b45309;
+}
+
 .tb-summary {
   color: var(--text-secondary);
 }

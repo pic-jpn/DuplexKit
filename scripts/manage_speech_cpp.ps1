@@ -106,10 +106,14 @@ function Start-SpeechServer {
         Stop-SpeechServer
     }
 
+    $isLocalGguf = $Model.ToLower().EndsWith(".gguf") -and (Test-Path $Model)
+    $quotedModel = if ($Model -match '\s') { "`"$Model`"" } else { $Model }
     $argsList = @("serve")
     if (-not $AsrOnly) {
-        $voiceFile = Ensure-VoiceEncoded -wavPath $RefWav -name $VoiceName
-        $argsList += @($Model)
+        if (-not $isLocalGguf) {
+            $voiceFile = Ensure-VoiceEncoded -wavPath $RefWav -name $VoiceName
+        }
+        $argsList += @($quotedModel)
     }
     if (-not [string]::IsNullOrWhiteSpace($AsrModel)) {
         $argsList += @($AsrModel, "--language", $AsrLanguage)
@@ -119,9 +123,11 @@ function Start-SpeechServer {
         "--port", "$Port"
     )
     if (-not $AsrOnly) {
-        $argsList += @("--add-voice", "${VoiceName}=${voiceFile}")
-        if (-not [string]::IsNullOrWhiteSpace($CodecDecoder)) {
-            $argsList += @("--codec-decoder", $CodecDecoder)
+        if (-not $isLocalGguf) {
+            $argsList += @("--add-voice", "${VoiceName}=${voiceFile}")
+            if (-not [string]::IsNullOrWhiteSpace($CodecDecoder)) {
+                $argsList += @("--codec-decoder", $CodecDecoder)
+            }
         }
     }
 

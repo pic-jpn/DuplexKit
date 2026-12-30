@@ -243,10 +243,10 @@ class SpeechCppASR:
         if active_idx.size < min_active_frames:
             return ""
 
-        # 40ms (2 frames) trailing pad ensures wav_trimmed stabilizes by sil=1 (80ms)
-        # so the sil=2 SPEAK commit probe hits the 0.02ms cache instead of re-running HTTP ASR!
+        # 120ms (6 frames) trailing pad preserves soft sentence-final Japanese morae ("〜くらい？")
+        # while still stabilizing by sil=2 (160ms) so subsequent silence probes hit the 0.02ms cache!
         lead_pad_frames = 6  # 120ms leading pad (preserves soft consonant onsets)
-        tail_pad_frames = 2  # 40ms trailing pad
+        tail_pad_frames = 6  # 120ms trailing pad
         start_f = max(0, int(active_idx[0]) - lead_pad_frames)
         end_f = min(n_frames, int(active_idx[-1]) + 1 + tail_pad_frames)
         wav_trimmed = wav[start_f * frame_len : end_f * frame_len]

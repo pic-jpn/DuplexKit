@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import re
 import time
 from typing import List, Optional, Tuple
 
@@ -59,6 +60,7 @@ async def run_case(
     ]
 
     asr_finals: List[Tuple[float, str]] = []
+    user_overlaps: List[Tuple[float, str]] = []
     ai_responses: List[AIResponseRecord] = []
     ai_backchannels: List[Tuple[float, str]] = []
     barge_ins: List[float] = []
@@ -188,6 +190,10 @@ async def run_case(
                     txt = (msg.get("text") or "").strip()
                     if txt:
                         ai_backchannels.append((at, txt))
+                elif mtype == "duplex.backchannel" and msg.get("role") == "user":
+                    txt = (msg.get("text") or "").strip()
+                    if txt:
+                        user_overlaps.append((at, txt))
 
         async def send_loop() -> None:
             try:
@@ -207,13 +213,30 @@ async def run_case(
                                     break
                             await _send_silence_for(step.delay_sec)
                     elif step.trigger == "during_ai_speech":
-                        # Wait until AI actually starts outputting audio, then wait `delay_sec`
+                        # Wait until AI actually starts outputting audio, then either:
+                        # - wait for `wait_for_ai_transcript_regex` to match in live AI transcript + `delay_sec`
+                        #   (capped at `max_wait_ai_sec` after AI audio start), or
+                        # - wait `delay_sec` after AI audio start.
                         state["ai_turn_audio_start"] = None
-                        wait_until = time.monotonic() + 12.0
+                        pat = re.compile(step.wait_for_ai_transcript_regex) if step.wait_for_ai_transcript_regex else None
+                        matched_ts: Optional[float] = None
+                        wait_until = time.monotonic() + max(12.0, float(step.max_wait_ai_sec) + 4.0)
                         while time.monotonic() < wait_until:
                             await _send_frame(None)
                             st_ts = state["ai_turn_audio_start"]
-                            if st_ts is not None and ((time.monotonic() - t0) - st_ts) >= step.delay_sec:
+                            if st_ts is None:
+                                continue
+                            now_rel = time.monotonic() - t0
+                            elapsed = now_rel - st_ts
+                            if pat is not None:
+                                cur_tr = "".join(state["active_transcript_parts"])
+                                if matched_ts is None and pat.search(cur_tr):
+                                    matched_ts = now_rel
+                                if matched_ts is not None and (now_rel - matched_ts) >= step.delay_sec:
+                                    break
+                                if elapsed >= float(step.max_wait_ai_sec):
+                                    break
+                            elif elapsed >= step.delay_sec:
                                 break
 
                     # Stream the male-voice user PCM at 80ms cadence
@@ -243,13 +266,19 @@ async def run_case(
                     next_is_overlap = (idx + 1 < len(spec.steps)) and (spec.steps[idx + 1].trigger == "during_ai_speech")
                     if not next_is_overlap:
                         done_before = state["ai_done_count"]
+                        barge_ins_before = len(barge_ins)
                         hard_deadline = time.monotonic() + max(28.0, step.response_timeout_sec)
                         idle_deadline = time.monotonic() + step.response_timeout_sec
                         seen_response = False
                         while time.monotonic() < hard_deadline:
                             await _send_frame(None)
                             now_rel = time.monotonic() - t0
-                            if state["ai_done_count"] > done_before:
+                            if step.trigger == "during_ai_speech" and len(barge_ins) > barge_ins_before:
+                                # When a barge-in (YIELD) happened during this overlap step, ignore the
+                                # interrupted AI turn finishing and wait for the NEW post-barge-in reply!
+                                if any(r.start_sec >= step_start for r in ai_responses):
+                                    seen_response = True
+                            elif state["ai_done_count"] > done_before:
                                 seen_response = True
                             if seen_response and (now_rel - state["ai_last_audio_ts"]) >= 1.2:
                                 break
@@ -260,9 +289,10 @@ async def run_case(
                             )
                             if not ai_actively_streaming and time.monotonic() >= idle_deadline:
                                 break
-                            # Also finish cleanly if CONTINUE finished an already-started turn
+                            # Also finish cleanly if CONTINUE finished an already-started turn (only when NO barge-in occurred!)
                             if (
                                 step.trigger == "during_ai_speech"
+                                and len(barge_ins) == 0
                                 and state["ai_done_count"] >= 1
                                 and (now_rel - step_end) >= 2.5
                                 and (now_rel - state["ai_last_audio_ts"]) >= 1.2
@@ -333,6 +363,7 @@ async def run_case(
         duration_sec=total_dur,
         steps=step_timelines,
         asr_finals=asr_finals,
+        user_overlaps=user_overlaps,
         ai_responses=ai_responses,
         ai_backchannels=ai_backchannels,
         barge_ins=barge_ins,
@@ -350,10 +381,16 @@ async def run_case(
     )
     if sc.failures:
         print(f"  FAILURES: {sc.failures}", flush=True)
+    timeline_log: List[Tuple[float, int, str]] = []
     for t, txt in asr_finals:
-        print(f"  [t={t:5.2f}s] USER(M): {txt}", flush=True)
+        timeline_log.append((t, 0, f"  [t={t:5.2f}s] USER(M)    : {txt}"))
+    for t, txt in user_overlaps:
+        timeline_log.append((t, 1, f"  [t={t:5.2f}s] USER(ovl)  : {txt}"))
     for r in ai_responses:
-        print(f"  [t={r.start_sec:5.2f}s..{r.done_sec:5.2f}s] AI(F)  : {r.transcript}", flush=True)
+        timeline_log.append((r.start_sec, 2, f"  [t={r.start_sec:5.2f}s..{r.done_sec:5.2f}s] AI(F)      : {r.transcript}"))
+    timeline_log.sort(key=lambda x: (x[0], x[1]))
+    for _, _, l_str in timeline_log:
+        print(l_str, flush=True)
     return rec, sc
 
 

@@ -26,7 +26,10 @@ import numpy as np
 import torch
 
 from duplex_kit.config import (
+    apply_model_preset,
     apply_runtime_config_updates,
+    detect_active_model_preset,
+    get_model_presets_info,
     get_runtime_config_items,
     save_config_toml,
 )
@@ -74,6 +77,7 @@ class DuplexAPIServer:
         self._ws_lock = asyncio.Lock()
         self._active_ws: Optional[web.WebSocketResponse] = None
         self._active_session_done: Optional[asyncio.Event] = None
+        self._model_reload_lock = asyncio.Lock()
 
     @property
     def active_model_id(self) -> str:
@@ -106,10 +110,17 @@ class DuplexAPIServer:
     # REST Endpoints (OpenAI-compatible + DuplexKit helpers)
     # ------------------------------------------------------------------
     async def handle_health(self, request: web.Request) -> web.Response:
+        in_mode = getattr(self.engine, "active_input_mode", "text_only")
+        srv_mode = (
+            "mock"
+            if self.engine.is_mock
+            else ("single_model_audio_kv" if in_mode != "text_only" else "single_model_text_kv")
+        )
         return web.json_response(
             {
                 "status": "ok",
-                "mode": "mock" if self.engine.is_mock else "single_model_text_kv",
+                "mode": srv_mode,
+                "input_mode": in_mode,
                 "model": self.active_model_id,
                 "thinker_enabled": bool(self.engine.split_brain_enabled),
             }
@@ -137,7 +148,16 @@ class DuplexAPIServer:
                 "sample_rate": self.config.sample_rate,
                 "samples_per_frame": self.engine.samples_per_frame,
                 "frame_duration_ms": round(self.engine.frame_duration_sec * 1000.0, 2),
-                "mode": "mock" if self.engine.is_mock else "single_model_text_kv",
+                "mode": (
+                    "mock"
+                    if self.engine.is_mock
+                    else (
+                        "single_model_audio_kv"
+                        if getattr(self.engine, "active_input_mode", "text_only") != "text_only"
+                        else "single_model_text_kv"
+                    )
+                ),
+                "input_mode": getattr(self.engine, "active_input_mode", "text_only"),
                 "model": self.active_model_id,
                 "tts_backend": "mock" if self.engine.is_mock else "speech_cpp",
                 "asr_backend": "mock" if self.engine.is_mock else "speech_cpp",
@@ -159,9 +179,69 @@ class DuplexAPIServer:
         return web.json_response(
             {
                 "config_source": self.config.config_source or "defaults",
+                "active_model": self.active_model_id,
+                "active_model_preset": detect_active_model_preset(self.config, self.active_model_id),
+                "model_presets": get_model_presets_info(self.config),
                 "items": get_runtime_config_items(self.config),
             }
         )
+
+    async def handle_apply_model_preset(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+
+        preset_id = str((body or {}).get("preset_id") or "").strip()
+        save_to_file = bool((body or {}).get("save_to_file", False))
+        if not preset_id:
+            return web.json_response({"ok": False, "error": "preset_id is required"}, status=400)
+
+        if self._active_ws is not None and not self._active_ws.closed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "Cannot switch model preset during an active call. End the call first.",
+                },
+                status=409,
+            )
+
+        async with self._model_reload_lock:
+            try:
+                res = apply_model_preset(self.config, preset_id)
+                reload_needed = bool(res["model_changed"] or res["prompt_changed"])
+                if reload_needed:
+                    await asyncio.to_thread(
+                        self.engine.reload_llm,
+                        bool(res["model_changed"]),
+                    )
+                else:
+                    self.engine.apply_runtime_config()
+
+                saved_path: Optional[str] = None
+                if save_to_file:
+                    saved_path = str(save_config_toml(self.config))
+
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "preset_id": preset_id,
+                        "active_model": self.active_model_id,
+                        "active_model_preset": detect_active_model_preset(
+                            self.config, self.active_model_id
+                        ),
+                        "input_mode": getattr(self.engine, "active_input_mode", "text_only"),
+                        "model_reloaded": bool(res["model_changed"]),
+                        "applied": res["applied"],
+                        "saved_path": saved_path,
+                        "model_presets": get_model_presets_info(self.config),
+                        "items": get_runtime_config_items(self.config),
+                    }
+                )
+            except FileNotFoundError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=404)
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def handle_update_config(self, request: web.Request) -> web.Response:
         try:
@@ -565,9 +645,14 @@ class DuplexAPIServer:
                 )
 
             # 3. AI Audio & Transcript deltas -> standard Realtime `response.audio.delta`
-            # Keep streaming inter-clause pause silence frames while the turn is active so the
-            # browser AudioWorklet ring buffer does not underrun and click at clause boundaries.
-            in_active_turn_pause = was_ai_speaking and session.vocal_buffer.is_speaking_turn
+            # Keep streaming inter-clause pause silence frames while the turn is active (including
+            # brief TTS synthesis gaps while `speak_in_flight` is True) so the browser AudioWorklet
+            # ring buffer does not underrun and multi-sentence turns are not split into multiple responses.
+            kv_st = self.engine._get_kv_state(session) if hasattr(self.engine, "_get_kv_state") else None
+            turn_still_generating = session.vocal_buffer.is_speaking_turn or bool(
+                getattr(kv_st, "speak_in_flight", False)
+            )
+            in_active_turn_pause = was_ai_speaking and turn_still_generating
             ai_active = (
                 (not step_res.is_muted)
                 or bool(step_res.text_piece)
@@ -617,7 +702,7 @@ class DuplexAPIServer:
                         }
                     )
                 was_ai_speaking = not step_res.is_backchannel_frame
-            elif was_ai_speaking and not session.vocal_buffer.is_speaking_turn:
+            elif was_ai_speaking and not turn_still_generating:
                 was_ai_speaking = False
                 await _finish_response_if_active()
 
@@ -818,6 +903,7 @@ class DuplexAPIServer:
         app.router.add_get("/v1/duplex/info", self.handle_duplex_info)
         app.router.add_get("/v1/duplex/config", self.handle_get_config)
         app.router.add_post("/v1/duplex/config", self.handle_update_config)
+        app.router.add_post("/v1/duplex/model-preset", self.handle_apply_model_preset)
         app.router.add_post("/v1/duplex/voices", self.handle_upload_voice)
         return app
 
@@ -841,11 +927,21 @@ def main() -> None:
     parser.add_argument("--host", type=str, default=None, help="Bind host (overrides config.toml)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (overrides config.toml)")
     parser.add_argument("--model", type=str, default=None, help="GGUF model path (overrides config.toml)")
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default=None,
+        help="Recommended model preset ID (e.g. gemma4_12b_q4, gemma4_e4b_q4)",
+    )
     parser.add_argument("--ref-wav", type=str, default=None, help="Reference WAV path (overrides config.toml)")
     parser.add_argument("--mock", action="store_true", help="Run in lightweight mock mode (no GPU/LLM/TTS required)")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.mock:
+        cfg.mock = True
+    if args.preset:
+        apply_model_preset(cfg, args.preset)
     if args.host:
         cfg.server.host = args.host
     if args.port:
@@ -854,8 +950,6 @@ def main() -> None:
         cfg.llm.model_path = args.model
     if args.ref_wav:
         cfg.tts.ref_wav = args.ref_wav
-    if args.mock:
-        cfg.mock = True
 
     print(
         f"[DuplexKit API] Starting Single-Model Multi-Seq TextKV Server "

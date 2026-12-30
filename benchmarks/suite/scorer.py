@@ -37,6 +37,7 @@ class CaseRunRecord:
     duration_sec: float
     steps: List[StepTimeline] = field(default_factory=list)
     asr_finals: List[Tuple[float, str]] = field(default_factory=list)
+    user_overlaps: List[Tuple[float, str]] = field(default_factory=list)
     ai_responses: List[AIResponseRecord] = field(default_factory=list)
     ai_backchannels: List[Tuple[float, str]] = field(default_factory=list)
     barge_ins: List[float] = field(default_factory=list)
@@ -87,6 +88,11 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
             r.done_sec >= final_step.end_sec for r in rec.ai_responses
         ):
             ttfa_ms = 0.0
+        elif spec.expect_barge_in == "steer_or_yield" and any(
+            r.done_sec >= final_step.end_sec + 0.5 for r in rec.ai_responses
+        ):
+            # Seamless in-flight STEER continues inside the existing AIResponseRecord without barge-in.
+            ttfa_ms = 0.0
         else:
             missed_turn = True
 
@@ -117,8 +123,17 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
         if not ok_cut:
             failures.append(f"Premature cut-ins={premature_cut_ins} (max {spec.max_premature_cut_ins})")
 
-    # 3. Overlap / Barge-in handling (Category B & D2)
+    # 3. Overlap / Barge-in handling & transition gap diagnostics (Category B & D2)
     overlap_steps = [st for st in rec.steps if st.trigger == "during_ai_speech"]
+    if overlap_steps and len(rec.ai_responses) >= 2:
+        metrics["steer_transition_gap_ms"] = round(
+            max(0.0, (rec.ai_responses[1].start_sec - rec.ai_responses[0].done_sec) * 1000.0),
+            1,
+        )
+        first_tr = (rec.ai_responses[0].transcript or "").strip()
+        metrics["first_segment_ended_at_punct"] = bool(
+            first_tr and first_tr[-1] in ("。", "！", "？", "!", "?", "、", "，", "…")
+        )
     if spec.expect_barge_in is not None and overlap_steps:
         ov_st = overlap_steps[0]
         ov_barge_ins = [t for t in rec.barge_ins if (ov_st.start_sec - 0.1) <= t <= (ov_st.end_sec + 2.5)]
@@ -184,9 +199,15 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
                     aligned += 1
             metrics["bc_pause_aligned_ratio"] = round(aligned / len(rec.ai_backchannels), 2)
 
-    # 5. Content & Fact Recall (checked against the final AI response)
-    final_ai_text = _normalize_ja_num(rec.ai_responses[-1].transcript if rec.ai_responses else "")
-    metrics["final_ai_transcript"] = rec.ai_responses[-1].transcript if rec.ai_responses else ""
+    # 5. Content, Fact Recall & Backchannel-Opener Echo Check (checked against the final AI response)
+    raw_final_ai = rec.ai_responses[-1].transcript if rec.ai_responses else ""
+    final_ai_text = _normalize_ja_num(raw_final_ai)
+    metrics["final_ai_transcript"] = raw_final_ai
+    if bc_texts and raw_final_ai:
+        last_bc_clean = bc_texts[-1].strip(" ！!。、,…")
+        metrics["bc_echoed_in_opener"] = bool(
+            len(last_bc_clean) >= 3 and raw_final_ai.lstrip().startswith(last_bc_clean)
+        )
 
     if spec.expected_keywords:
         hits = [kw for kw in spec.expected_keywords if _normalize_ja_num(kw) in final_ai_text]
@@ -283,10 +304,20 @@ def write_suite_reports(
             lines.append(f"- AI Backchannels: {bcs}")
         if r.barge_ins:
             lines.append(f"- Barge-ins: {r.barge_ins}")
+        timeline_lines: List[Tuple[float, int, str]] = []
         for t, txt in r.asr_finals:
-            lines.append(f"- `[{t:5.2f}s]` **USER**: {txt}")
+            timeline_lines.append((t, 0, f"- `[{t:5.2f}s]` **USER**: {txt}"))
+        for t, txt in r.user_overlaps:
+            timeline_lines.append((t, 1, f"- `[{t:5.2f}s]` **USER (overlap)**: {txt}"))
+        for t, txt in r.ai_backchannels:
+            timeline_lines.append((t, 2, f"- `[{t:5.2f}s]` **AI (BC)**: {txt}"))
         for resp in r.ai_responses:
-            lines.append(f"- `[{resp.start_sec:5.2f}s..{resp.done_sec:5.2f}s]` **AI**: {resp.transcript}")
+            timeline_lines.append(
+                (resp.start_sec, 3, f"- `[{resp.start_sec:5.2f}s..{resp.done_sec:5.2f}s]` **AI**: {resp.transcript}")
+            )
+        timeline_lines.sort(key=lambda x: (x[0], x[1]))
+        for _, _, tline in timeline_lines:
+            lines.append(tline)
 
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return json_path, md_path

@@ -39,7 +39,7 @@ class EagernessProfile:
 EAGERNESS_PROFILES: Dict[str, EagernessProfile] = {
     "low": EagernessProfile(
         name="low",
-        vap_turn_end_thr=0.55,
+        vap_turn_end_thr=0.62,
         llm_fallback_sil_frames=12,  # 0.96s
         safety_commit_sil_frames=25,  # 2.00s
         bc_min_age_frames=30,
@@ -50,7 +50,7 @@ EAGERNESS_PROFILES: Dict[str, EagernessProfile] = {
     ),
     "medium": EagernessProfile(
         name="medium",
-        vap_turn_end_thr=0.35,
+        vap_turn_end_thr=0.58,
         llm_fallback_sil_frames=7,  # 0.56s
         safety_commit_sil_frames=25,  # 2.00s
         bc_min_age_frames=16,
@@ -61,7 +61,7 @@ EAGERNESS_PROFILES: Dict[str, EagernessProfile] = {
     ),
     "high": EagernessProfile(
         name="high",
-        vap_turn_end_thr=0.25,
+        vap_turn_end_thr=0.42,
         llm_fallback_sil_frames=4,  # 0.32s
         safety_commit_sil_frames=25,  # 2.00s
         bc_min_age_frames=10,
@@ -103,6 +103,8 @@ class TurnProbeInput:
     frames_since_last_bc: int
     kv_near_full: bool = False
     enable_backchannel: bool = True
+    vowel_stretch: bool = False
+    vap_p_fut: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -147,20 +149,72 @@ class TurnPolicy:
         if inp.kv_near_full and inp.voiced_frames >= 1:
             return TurnDecision("SPEAK", "kv_near_full")
 
-        # 1. Turn-End Detection (2-stage: MaAI acoustic + LLM semantic)
+        # 1. Turn-End Detection (2-stage: MaAI acoustic + LLM semantic, with long-monologue floor holding)
         has_speech = inp.voiced_frames >= 3 or (inp.has_asr_text and inp.voiced_frames >= 1)
-        if has_speech and inp.silence_frames >= 1:
+        actively_stretching = inp.vowel_stretch and inp.silence_frames <= 2
+        # Once a speaker has held the floor for >= 90 voiced frames (~7.2s continuous monologue/story),
+        # require >= 15 silence frames (1.20s) so dramatic ~1.0s inter-sentence pauses never cut in.
+        in_long_monologue = inp.voiced_frames >= 90
+        min_stage1_sil = 15 if in_long_monologue else 1
+        eff_vap_thr = max(prof.vap_turn_end_thr, 0.50) if in_long_monologue else prof.vap_turn_end_thr
+        eff_fallback_sil = max(prof.llm_fallback_sil_frames, 15) if in_long_monologue else prof.llm_fallback_sil_frames
+
+        # Acoustic×semantic early gate: when LLM is decisive AND MaAI already projects a turn shift on both
+        # p_now and p_future, do NOT wait for the energy VAD to count silence frames (reverb/breath tails
+        # often keep sil=0 for one extra 240ms probe even though the user has clearly finished).
+        maai_llm_early = (
+            not in_long_monologue
+            and inp.vap_ready
+            and inp.p_s >= 0.95
+            and inp.p_w <= 0.03
+            and inp.vap_p_now >= 0.50
+            and inp.vap_p_fut >= 0.75
+        )
+        if has_speech and not actively_stretching and maai_llm_early:
+            return TurnDecision("SPEAK", "maai_llm_early")
+
+        if has_speech and not actively_stretching and inp.silence_frames >= min_stage1_sil:
             llm_ready = self.is_llm_turn_complete(inp.p_w, inp.p_b, inp.p_s)
             if inp.vap_ready:
-                # Stage 1 (primary): MaAI acoustic EoT AND LLM semantic completion
-                if inp.vap_p_now >= prof.vap_turn_end_thr and llm_ready:
+                # Stage 1a (primary): MaAI acoustic EoT AND LLM semantic completion ([S] dominant).
+                # For very short pauses (sil <= 2, <=160ms), also require vap_p_fut >= eff_vap_thr
+                # so brief mid-sentence comma pauses (vap_p_now ~0.40-0.53) never trigger cut-ins.
+                if (
+                    inp.vap_p_now >= eff_vap_thr
+                    and (inp.silence_frames >= 3 or inp.vap_p_fut >= eff_vap_thr)
+                    and llm_ready
+                ):
                     return TurnDecision("SPEAK", "maai_and_llm")
+                # Stage 1a-fast: When LLM is >=92% decisive ([S]>=0.92, [W]<=0.04) after >=160ms silence
+                # and MaAI future projection already predicts AI turn shift (>=0.72), commit immediately
+                # without waiting an extra 240ms chunk for vap_p_now to catch up.
+                if (
+                    not in_long_monologue
+                    and inp.silence_frames >= 2
+                    and inp.p_s >= 0.92
+                    and inp.p_w <= 0.04
+                    and inp.vap_p_fut >= 0.72
+                ):
+                    return TurnDecision("SPEAK", "maai_fut_and_decisive_llm")
+                # Stage 1b (casual remark shift): MaAI predicts sustained turn shift (both p_now & p_future
+                # favor AI) AND LLM is >=94% certain user stopped holding ([W] <= 0.06) with non-trivial [S].
+                if (
+                    not in_long_monologue
+                    and inp.silence_frames >= 4
+                    and inp.vap_p_now >= max(eff_vap_thr, 0.50)
+                    and inp.vap_p_fut >= 0.52
+                    and inp.p_w <= 0.06
+                    and inp.p_s >= 0.12
+                ):
+                    return TurnDecision("SPEAK", "maai_shift_and_low_pw")
                 # Stage 2 (fallback): LLM clearly complete + sustained silence when MaAI stays cautious
-                if inp.silence_frames >= prof.llm_fallback_sil_frames and inp.p_s >= 0.70 and inp.p_s > inp.p_w:
+                if inp.silence_frames >= eff_fallback_sil and inp.p_s >= 0.70 and inp.p_s > inp.p_w:
                     return TurnDecision("SPEAK", "llm_complete_fallback")
             else:
                 # Fallback when MaAI is not installed
-                if inp.silence_frames >= prof.llm_fallback_sil_frames and llm_ready:
+                if inp.silence_frames >= eff_fallback_sil and (
+                    llm_ready or (not in_long_monologue and inp.p_w <= 0.06 and inp.p_s >= 0.15)
+                ):
                     return TurnDecision("SPEAK", "silence_and_llm")
 
         # 2. Pure noise / non-speech abort ([I])
@@ -172,13 +226,17 @@ class TurnPolicy:
         ):
             return TurnDecision("CANCEL", "ignore_noise")
 
-        # 3. Single-lane breath-pause backchannel (P(B) based)
+        # 3. Single-lane breath-pause backchannel:
+        #    Follows VAP theory (p_future < 0.52 = user retains future floor) & low P(S) < 0.10.
         eff_cooldown = self.effective_bc_cooldown(eagerness)
         in_breath_pause = 2 <= inp.silence_frames <= 15
+        vap_user_keeps_floor = (not inp.vap_ready) or (inp.vap_p_fut < 0.52)
         if (
             inp.enable_backchannel
             and in_breath_pause
-            and inp.p_s < 0.35
+            and vap_user_keeps_floor
+            and inp.p_s < 0.10
+            and (inp.p_w + inp.p_b) >= 0.85
             and inp.p_b >= prof.bc_pb_threshold
             and inp.has_fresh_bc_segment
             and inp.turn_age_frames >= prof.bc_min_age_frames
@@ -218,14 +276,16 @@ class TurnPolicy:
         p_b: float,
         p_s: float,
         is_text_only: bool = True,
+        vap_p_fut: float = 0.5,
+        vap_ready: bool = False,
     ) -> bool:
         """Whether to speculatively prefetch the 1st clause ahead of final turn commit."""
         if voiced_frames < 6:
             return False
         if is_text_only:
-            return (silence_frames >= 2 and p_s >= 0.30) or (
-                silence_frames >= 1 and p_s >= 0.60 and p_w < 0.20
-            )
+            # Never launch a ~1s blocking GPU prefetch while sil==0 (user still speaking);
+            # doing so starves the next turn_push_probe() and causes sil=0 -> sil=28 TTFA spikes.
+            return silence_frames >= 1 and p_s >= 0.35
         return (silence_frames >= 1 and (p_s >= 0.16 or (p_s + p_b) >= 0.25)) or (
             silence_frames == 0 and p_s >= 0.42
         )
@@ -240,9 +300,14 @@ class TurnPolicy:
         """Acoustic check (MaAI or silence fallback) for when overlapping user speech ends."""
         if silence_frames < 1:
             return False
+        # Even when MaAI VAP is active, cap silence wait at 6 frames (480ms) so AI playback
+        # does not keep vap_p_now artificially depressed while avoiding premature cut on brief
+        # intra-utterance pauses (e.g. "あ、案1がいいね！" + 250ms + "それ詳しく教えて。").
+        if silence_frames >= 6:
+            return True
         if vap_ready:
             return vap_p_now >= self.profile(eagerness).vap_turn_end_thr
-        return silence_frames >= 4
+        return False
 
     def should_immediate_yield(
         self,
@@ -258,7 +323,11 @@ class TurnPolicy:
 
     def should_sustained_speech_yield(self, overlap_voiced_frames: int, last_action: str) -> bool:
         """Safety yield if user speaks continuously over AI and LLM did not judge CONTINUE."""
+        if last_action == "STEER":
+            # Allow user to finish full steering instructions ("あ、もっと短く一言でまとめて！" ~1.8-3.0s)
+            # instead of cutting STEER into a broken YIELD mid-sentence at 1.44s!
+            return overlap_voiced_frames >= max(45, self.overlap_sustained_yield_frames * 2)
         return (
             overlap_voiced_frames >= self.overlap_sustained_yield_frames
-            and last_action in ("HOLD", "YIELD", "STEER")
+            and last_action in ("HOLD", "YIELD")
         )
