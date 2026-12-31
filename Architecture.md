@@ -19,7 +19,7 @@ flowchart TD
 
     Engine -->|"音響フレーム"| VAP["MaAI VAP (CPU 12.5Hz)\n音響ターン終了確率 p_now"]
     Engine -->|"16kHz PCM"| Prosody["prosody_lite (純NumPy)\n語尾伸び・疑問上昇調・声のテンション"]
-    Engine -->|"増分音声"| ASR["speech.cpp ASR (:7860)\nnemotron-3.5-asr-streaming-0.6b-ja-dialogue"]
+    Engine -->|"増分音声"| ASR["speech.cpp ASR (:7860)\ncohere-transcribe-2.0-nano"]
 
     subgraph Brain["StreamingKVBrain (単一GGUFモデル・3シーケンスKV共有)"]
         Seq0["seq_id=0: Talker (前景対話)\n・LCP差分TextKV同期 + 句ピン留め\n・1トークンプローブ P(W/B/S/I) → seq_rm\n・文節KVチェックポイント + Lookaheadスロットル"]

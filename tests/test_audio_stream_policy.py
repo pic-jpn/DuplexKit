@@ -1,0 +1,161 @@
+from dataclasses import replace
+from threading import Lock
+from unittest.mock import Mock, patch
+import unittest
+
+import torch
+
+from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine, _StreamingKVState
+from duplex_kit.runtime.text_cues import is_explicit_stop
+from duplex_kit.runtime.turn_policy import TurnPolicy, TurnProbeInput
+
+
+class FramePrefetchTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = object.__new__(StreamingKVDuplexEngine)
+        self.engine.turn_policy = TurnPolicy()
+        self.engine.vap_detector = Mock()
+        self.engine.vap_detector.snapshot.return_value = (0.6, 0.7, True)
+        self.engine._launch_kv_prefetch_first_clause = Mock()
+        self.state = _StreamingKVState(turn_active=True, turn_start_frame=1, turn_voiced_frames=20,
+                                       last_frame_idx=23, prefetch_wait_frame=21, prefetch_wait_voiced=20,
+                                       turn_silence_frames=2, turn_last_p_s=0.1)
+
+    def tick(self):
+        self.engine._check_frame_prefetch_locked(None, self.state, 1)
+
+    def test_new_vap_without_another_probe_can_launch_once(self):
+        self.engine.vap_detector.snapshot.return_value = (0.4, 0.5, True)
+        self.tick()
+        self.engine._launch_kv_prefetch_first_clause.assert_not_called()
+        self.state.last_frame_idx += 1
+        self.engine.vap_detector.snapshot.return_value = (0.6, 0.7, True)
+        self.tick()
+        self.assertTrue(self.state.spec_prefetch_in_flight)
+        self.assertTrue(self.state.turn_active)
+        self.assertFalse(self.state.speak_in_flight)
+        self.tick()
+        self.state.spec_prefetch_in_flight = False
+        self.tick()
+        self.engine._launch_kv_prefetch_first_clause.assert_called_once()
+
+    def test_reject_stale_or_ineligible_wait(self):
+        original = self.state
+        for key, value in dict(turn_active=False, turn_silence_frames=0, stop_requested=True,
+                               turn_probe_in_flight=True, overlap_sync_in_flight=True,
+                               spec_prefetch_in_flight=True, spec_first_clause={}, speak_in_flight=True,
+                               last_frame_idx=30, turn_voiced_frames=21, prefetch_wait_frame=0).items():
+            with self.subTest(key=key):
+                self.state = replace(original, **{key: value})
+                self.tick()
+                self.engine._launch_kv_prefetch_first_clause.assert_not_called()
+
+    def test_long_pause_threshold_uses_current_frame(self):
+        self.state.turn_voiced_frames = self.state.prefetch_wait_voiced = 95
+        self.state.turn_silence_frames = 11
+        self.tick()
+        self.engine._launch_kv_prefetch_first_clause.assert_not_called()
+        self.state.turn_silence_frames += 1
+        self.state.last_frame_idx += 1
+        self.tick()
+        self.engine._launch_kv_prefetch_first_clause.assert_called_once()
+
+
+class StreamingAudioTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = TurnPolicy()
+        self.pause = TurnProbeInput(
+            p_w=1, p_b=0, p_s=0, p_i=0, vap_p_now=.85, vap_p_fut=.78,
+            vap_ready=True, voiced_frames=50, silence_frames=7, turn_age_frames=60,
+            has_asr_text=False, has_fresh_bc_segment=True, bc_count=0,
+            frames_since_last_bc=100, audio_stream=True,
+        )
+
+    def action(self, **changes):
+        return self.policy.decide_listening_turn(replace(self.pause, **changes), "medium").action
+
+    def test_silent_encoder_wait(self):
+        self.assertEqual(self.action(), "SPEAK")
+        self.assertEqual(self.action(silence_frames=6), "WAIT")
+        self.assertEqual(self.action(audio_stream=False), "WAIT")
+        self.assertEqual(self.action(vap_ready=False), "WAIT")
+        self.assertEqual(self.action(p_i=1, p_w=0), "WAIT")
+        self.assertEqual(self.action(vap_p_now=.2, silence_frames=13), "SPEAK")
+
+    def test_narrative_pause(self):
+        self.assertEqual(self.action(voiced_frames=100, silence_frames=14), "WAIT")
+        self.assertEqual(self.action(voiced_frames=100, silence_frames=19), "SPEAK")
+        self.assertEqual(self.action(voiced_frames=100, silence_frames=16, p_s=.46, p_w=.51), "WAIT")
+
+    def test_acoustic_continuer(self):
+        args = dict(voiced=100, silence=3, since_bc=150, count=0,
+                    p_s=.01, p_i=0, vap_now=.7, vap_future=.6, eagerness="medium")
+        self.assertTrue(self.policy.acoustic_continuer(**args))
+        for override in (dict(voiced=20), dict(since_bc=50), dict(vap_future=.1),
+                         dict(p_s=.9), dict(silence=0), dict(count=1)):
+            self.assertFalse(self.policy.acoustic_continuer(**(args | override)))
+
+    def test_prefetch_waits_for_boundary(self):
+        args = dict(voiced_frames=40, silence_frames=2, p_s=.01, p_w=.99,
+                    p_b=0, is_text_only=False, vap_ready=True, vap_p_fut=.8)
+        self.assertTrue(self.policy.should_prefetch_first_clause(**args))
+        for override in (dict(silence_frames=0), dict(voiced_frames=100), dict(vap_p_fut=.25)):
+            self.assertFalse(self.policy.should_prefetch_first_clause(**(args | override)))
+
+    def test_stop_and_steer(self):
+        for text in ("ストップ！そこまでで大丈夫だよ。", "そこまでで大丈夫だよ。", "ちょっと待って"):
+            self.assertTrue(is_explicit_stop(text))
+        for text in ("箱根がいいね", "止めてと言われた", "もっと短くまとめて", "そこまでの道を教えて"):
+            self.assertFalse(is_explicit_stop(text))
+
+    def test_final_continue_probe_distinguishes_stop_from_agreement(self):
+        for text, action, probed in (
+            ("ストップ。", "YIELD", True), ("ストップ。", "YIELD", False),
+            ("うん、なるほど。", "CONTINUE", True),
+        ):
+            engine = Mock(active_input_mode="audio_stream", vap_detector=None, turn_policy=self.policy)
+            engine.kv_client.overlap_push_probe.return_value = dict(probed=probed, n_rows=int(probed), action="CONTINUE")
+            engine._sb_asr.transcribe_pcm_f32.return_value = text
+            session = Mock(state_lock=Lock(), closed=False, generation_epoch=1, overlap_events=[])
+            session.vocal_buffer.get_current_and_remaining_text.return_value = ("まずは", "京都です")
+            state = _StreamingKVState(overlap_active=True, overlap_voiced_frames=3,
+                                      overlap_silence_frames=6, overlap_pcm_history=[torch.ones(5760)])
+            StreamingKVDuplexEngine._launch_kv_overlap_probe(
+                engine, session, state, None, 1, is_first=False, user_finished=True
+            )
+            session.overlap_thread.join(timeout=5)
+            self.assertEqual(session.overlap_events[-1]["action"], action)
+            if action == "YIELD":
+                engine._trigger_yield_and_handoff.assert_called_once_with(session, state, reason="explicit_stop")
+            else:
+                engine._trigger_yield_and_handoff.assert_not_called()
+
+    def test_backchannel_rechecks_pause_before_enqueue(self):
+        engine = Mock(vap_detector=None)
+        engine.config.backchannel_gain = .72
+        engine._synthesize_backchannel_wav.return_value = torch.ones(1920)
+        session = Mock(state_lock=Lock(), closed=False, generation_epoch=1)
+        session.vocal_buffer.is_speaking = False
+        state = _StreamingKVState(turn_active=True, last_frame_idx=100, turn_silence_frames=3)
+
+        def schedule():
+            with patch("duplex_kit.runtime.duplex_engine.Thread") as thread:
+                StreamingKVDuplexEngine._launch_kv_backchannel(
+                    engine, session, state, 1, pregenerated_text="はい", bc_tier="neutral"
+                )
+                return thread.call_args.kwargs["target"]
+
+        expired = schedule()
+        state.last_frame_idx += 5
+        expired()
+        resumed = schedule()
+        state.turn_voiced_frames += 1
+        resumed()
+        session.vocal_buffer.enqueue_clause_waveform.assert_not_called()
+        self.assertFalse(state.bc_in_flight)
+        self.assertEqual(state.last_bc_frame, -100)
+        self.assertEqual(state.turn_bc_texts, [])
+        schedule()()
+        session.vocal_buffer.enqueue_clause_waveform.assert_called_once()
+        self.assertEqual(state.last_bc_frame, 105)
+        self.assertEqual(state.turn_bc_texts, ["はい"])

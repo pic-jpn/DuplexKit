@@ -134,12 +134,15 @@ class ThinkerConfig:
 @dataclass
 class ASRConfig:
     endpoint_url: str = "http://127.0.0.1:7860/v1/audio/transcriptions"
-    model: str = "nemotron-3.5-asr-streaming-0.6b-ja-dialogue"
+    model: str = "cohere-transcribe-2.0-nano"
     language: str = "ja"
     timeout_sec: float = 10.0
 
     def resolved_endpoint_url(self) -> str:
         return os.environ.get("DUPLEX_ASR_ENDPOINT", "").strip() or self.endpoint_url
+
+    def resolved_model(self) -> str:
+        return os.environ.get("DUPLEX_ASR_MODEL", "").strip() or self.model
 
 
 @dataclass

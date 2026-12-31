@@ -10,6 +10,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .tts_timing import current_timing
+
 try:
     import soundfile as _soundfile
 except Exception:
@@ -96,8 +98,13 @@ class AudioNormalizer:
             pcm, sr = self._decode_wave_stream(io.BytesIO(wav_bytes))
             waveform = pcm.mean(dim=0, keepdim=True) if pcm.size(0) > 1 else pcm
 
+        timing = current_timing()
+        if timing:
+            timing.mark("decode", input_rate=sr)
         if sr != self.target_sr:
             waveform = self.resample(waveform, orig_sr=sr, target_sr=self.target_sr)
+        if timing:
+            timing.mark("resample")
         return waveform.unsqueeze(0)
 
     @staticmethod

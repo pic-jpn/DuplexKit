@@ -43,10 +43,12 @@ class TurnStep:
     # "after_idle": wait `delay_sec` after previous AI turn finishes (or session start)
     # "during_ai_speech": inject `delay_sec` after AI starts outputting audio chunks
     #   (if `wait_for_ai_transcript_regex` is set, wait until AI's live transcript matches
-    #   that pattern, then wait `delay_sec`, with a fallback cap at `max_wait_ai_sec`).
+    #   that pattern, then wait `delay_sec`, fail the trigger at `max_wait_ai_sec`).
     trigger: Literal["after_idle", "during_ai_speech"] = "after_idle"
     delay_sec: float = 0.6
     wait_for_ai_transcript_regex: str = ""
+    topics: Tuple[str, ...] = ()
+    reject_if_heard: str = ""
     max_wait_ai_sec: float = 10.0
     segments: Tuple[UtteranceSegment, ...] = ()
     # Optional wait timeout for AI response after this step ends
@@ -289,21 +291,21 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
         case_id="B5",
         category="B",
         title="3案提示中の選択リアクション＋リプラン合流",
-        description="AIが案1を紹介し終えて案2に入りかけた頃に「案1がいいね」と反応した際、残り案を省いて案1の詳細説明へシームレス合流できるか",
+        description="最初に紹介された行き先を名指しで選び、残りの案を省いて詳細に移れるか",
         steps=(
             TurnStep(
                 trigger="after_idle",
                 delay_sec=0.4,
-                segments=(UtteranceSegment("週末の日帰り旅行でおすすめを3案、案1から順番に紹介してください。"),),
+                segments=(UtteranceSegment("箱根、鎌倉、日光から、おすすめ順に一つずつ詳しく紹介して。最初に一覧は言わないで。"),),
                 response_timeout_sec=18.0,
                 label="prompt_three_options",
             ),
             TurnStep(
                 trigger="during_ai_speech",
                 delay_sec=0.6,
-                wait_for_ai_transcript_regex=r"(?:案[1１一]|1つ目|一つ目|まず(?:は)?)[^。！？]{6,}[。！？]",
+                topics=("箱根", "鎌倉", "日光"),
                 max_wait_ai_sec=10.5,
-                segments=(UtteranceSegment("あ、案1がいいね！それ詳しく教えて。"),),
+                segments=(UtteranceSegment("あ、{topic}がいいね！そこを詳しく教えて。"),),
                 response_timeout_sec=14.0,
                 label="select_option_1",
             ),
@@ -327,6 +329,7 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             TurnStep(
                 trigger="during_ai_speech",
                 delay_sec=1.0,
+                reject_if_heard=r"案[1１一]|[1１一]つ目|まずは|最初の候補",
                 segments=(UtteranceSegment("あ、案1がいいね！"),),
                 response_timeout_sec=14.0,
                 label="premature_reaction_before_spoken",
@@ -454,7 +457,8 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
             ),
             TurnStep(
                 trigger="during_ai_speech",
-                delay_sec=2.0,
+                delay_sec=0.25,
+                wait_for_ai_transcript_regex=r"(?:富士山|姫路城|法隆寺|厳島神社|白川郷|屋久島|知床|原爆ドーム|日光|京都|奈良|小笠原|平泉|白神山地|軍艦島|石見銀山|富岡製糸場|琉球|熊野|沖ノ島|長崎|百舌鳥|縄文|佐渡|奄美|国立西洋美術館)",
                 segments=(UtteranceSegment("ストップ！そこまでで大丈夫だよ。"),),
                 response_timeout_sec=10.0,
                 label="t2_interrupt",

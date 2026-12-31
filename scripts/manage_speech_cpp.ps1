@@ -24,7 +24,7 @@ param(
     [string]$CodecDecoder = "w384-48k",
     [string]$RefWav = "",
     [string]$VoiceName = "sample_voice",
-    [string]$AsrModel = "",
+    [string]$AsrModel = "cohere-transcribe-2.0-nano",
     [string]$AsrLanguage = "ja",
     [switch]$AsrOnly = $false,
     [string]$SpeechDir = "$env:LOCALAPPDATA\DuplexKit\speech-cpp"
@@ -68,7 +68,16 @@ function Ensure-VoiceEncoded([string]$wavPath, [string]$name) {
 }
 
 function Stop-SpeechServer {
-    Get-Process -Name "speech" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $owners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($ownerId in $owners) {
+        $server = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+        if ($server -and $server.Path -eq $Exe) {
+            Stop-Process -InputObject $server -Force
+        } elseif ($server) {
+            throw "Port $Port is in use by another application."
+        }
+    }
     Start-Sleep -Milliseconds 300
 }
 

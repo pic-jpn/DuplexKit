@@ -3,8 +3,8 @@ GPU Streaming ASR client backed by Windows-native Vulkan `speech.cpp` HTTP serve
 (`POST /v1/audio/transcriptions`), compatible with DuplexKit TEXT_ONLY mode
 (Streaming ASR -> LCP Incremental Text KV).
 
-Default model: `nemotron-3.5-asr-streaming-0.6b-ja-dialogue` (DeNA AI FastConformer,
-0.68 GB Q8_0 on Vulkan GPU). Also works transparently with any `speech.cpp` recognition
+Default model: `cohere-transcribe-2.0-nano` (Cohere Labs,
+0.49 GB Q8_0 on Vulkan GPU). Also works transparently with any `speech.cpp` recognition
 model (`qwen3-asr-1.7b`, `parakeet-tdt_ctc-0.6b-ja-dialogue`, `reazonspeech-v2`, etc.).
 
 No PyTorch dependency: uses only stdlib (`http.client`, `wave`, `json`) + `numpy` so it
@@ -33,7 +33,7 @@ DEFAULT_SPEECH_CPP_ASR_ENDPOINT = (
 )
 DEFAULT_SPEECH_CPP_ASR_MODEL = (
     os.environ.get("DUPLEX_ASR_MODEL", "").strip()
-    or "nemotron-3.5-asr-streaming-0.6b-ja-dialogue"
+    or "cohere-transcribe-2.0-nano"
 )
 
 

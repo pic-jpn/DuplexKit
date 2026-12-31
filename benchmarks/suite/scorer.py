@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 
 from .cases import CaseSpec
 
@@ -17,12 +20,16 @@ class StepTimeline:
     trigger: str
     start_sec: float
     end_sec: float
+    last_voiced_sec: Optional[float] = None
+    heard: str = ""
+    topic: str = ""
+    user_text: str = ""
     pause_intervals_abs: List[Tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass
 class AIResponseRecord:
-    start_sec: float  # first audio delta timestamp (or transcript done if no audio)
+    start_sec: float  # first voiced main-response frame received
     done_sec: float
     transcript: str
     was_interrupted: bool = False
@@ -41,6 +48,9 @@ class CaseRunRecord:
     ai_responses: List[AIResponseRecord] = field(default_factory=list)
     ai_backchannels: List[Tuple[float, str]] = field(default_factory=list)
     barge_ins: List[float] = field(default_factory=list)
+    trigger_errors: List[str] = field(default_factory=list)
+    latency_events: List[Dict[str, Any]] = field(default_factory=list)
+    spoken_parts: List[Tuple[float, str]] = field(default_factory=list)
     mix_wav: str = ""
     stereo_wav: str = ""
 
@@ -74,33 +84,38 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
     failures: List[str] = []
     metrics: Dict[str, Any] = {}
 
-    # 1. TTFA & Missed Turn (measured on the final after_idle step, or last step for B/D)
-    final_step = rec.steps[-1] if rec.steps else None
-    ttfa_ms: Optional[float] = None
-    missed_turn = False
-    if final_step is not None:
-        # Find first AI response that started after (final_step.end_sec - 0.15)
-        # For B1/B4 (CONTINUE), AI may already be speaking continuously across the step.
-        post_resps = [r for r in rec.ai_responses if r.start_sec >= final_step.end_sec - 0.25]
-        if post_resps:
-            ttfa_ms = round(max(0.0, (post_resps[0].start_sec - final_step.end_sec) * 1000.0), 1)
-        elif spec.expect_barge_in in ("none", "continue_or_steer") and any(
-            r.done_sec >= final_step.end_sec for r in rec.ai_responses
-        ):
-            ttfa_ms = 0.0
-        elif spec.expect_barge_in == "steer_or_yield" and any(
-            r.done_sec >= final_step.end_sec + 0.5 for r in rec.ai_responses
-        ):
-            # Seamless in-flight STEER continues inside the existing AIResponseRecord without barge-in.
-            ttfa_ms = 0.0
-        else:
-            missed_turn = True
+    checks["scenario_completed"] = not rec.trigger_errors and len(rec.steps) == len(spec.steps)
+    if not checks["scenario_completed"]:
+        failures.extend(rec.trigger_errors or ["Incomplete test scenario"])
 
+    timings = []
+    for i, step in enumerate(rec.steps):
+        end = step.last_voiced_sec if step.last_voiced_sec is not None else step.end_sec
+        limit = rec.steps[i + 1].start_sec if i + 1 < len(rec.steps) else float("inf")
+        response = next((r for r in rec.ai_responses if end <= r.start_sec < limit), None)
+        delay = None
+        if response:
+            kind = "reply"
+            delay = round((response.start_sec - end) * 1000, 1)
+        elif step.trigger == "during_ai_speech" and spec.expect_barge_in != "yield" and any(
+            r.start_sec <= step.start_sec and r.done_sec >= end for r in rec.ai_responses
+        ):
+            kind = "continuation"
+        elif any(step.start_sec <= r.start_sec < end <= r.done_sec for r in rec.ai_responses):
+            kind = "early"
+        else:
+            kind = "missing"
+        timings.append(dict(label=step.label, trigger=step.trigger, kind=kind, ttfa_ms=delay))
+    metrics["turn_timings"] = timings
+    final = timings[-1] if timings and checks["scenario_completed"] else None
+    ttfa_ms = final["ttfa_ms"] if final else None
+    missed_turn = any(t["kind"] == "missing" for t in timings)
+    metrics["ttfa_kind"] = final["kind"] if final else "invalid"
     metrics["ttfa_ms"] = ttfa_ms
     metrics["missed_turn"] = missed_turn
     checks["no_missed_turn"] = not missed_turn
     if missed_turn:
-        failures.append("No AI response received after final user turn")
+        failures.append("No AI response received for one or more user turns")
 
     if spec.max_ttfa_ms is not None and ttfa_ms is not None:
         ok_ttfa = ttfa_ms <= spec.max_ttfa_ms
@@ -114,7 +129,8 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
         if st.trigger != "after_idle":
             continue
         for r in rec.ai_responses:
-            if (st.start_sec + 0.30) <= r.start_sec <= (st.end_sec - 0.25):
+            end = st.last_voiced_sec if st.last_voiced_sec is not None else st.end_sec
+            if st.start_sec <= r.start_sec < end:
                 premature_cut_ins += 1
     metrics["premature_cut_ins"] = premature_cut_ins
     if spec.max_premature_cut_ins is not None:
@@ -166,6 +182,14 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
             if not ai_active_after:
                 failures.append("AI stopped awkwardly after user agreement reaction")
 
+    for step in overlap_steps:
+        if step.topic:
+            after = "".join(t for at, t in rec.spoken_parts if at > step.end_sec)
+            others = set(spec.steps[step.step_index].topics) - {step.topic}
+            checks["selected_topic"] = step.topic in after and not any(t in after for t in others)
+            if not checks["selected_topic"]:
+                failures.append(f"Expected focus on {step.topic} after selection, heard {after!r}")
+
     # 4. Backchannel metrics (Count, Diversity, Pause Alignment)
     bc_texts = [t for _, t in rec.ai_backchannels]
     bc_count = len(bc_texts)
@@ -209,6 +233,11 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
             len(last_bc_clean) >= 3 and raw_final_ai.lstrip().startswith(last_bc_clean)
         )
 
+    if overlap_steps and spec.steps[overlap_steps[0].step_index].reject_if_heard and rec.spoken_parts:
+        final_ai_text = _normalize_ja_num("".join(
+            t for at, t in rec.spoken_parts if at > overlap_steps[0].start_sec
+        ))
+
     if spec.expected_keywords:
         hits = [kw for kw in spec.expected_keywords if _normalize_ja_num(kw) in final_ai_text]
         metrics["keyword_hits"] = hits
@@ -227,13 +256,19 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
         if not ok_forb:
             failures.append(f"Forbidden keywords appeared in final reply: {bad_hits}")
 
-    # 6. D2 Spoken-only recall sanity check (did AI respond with non-empty answer)
-    if spec.check_unspoken_spoiler and len(rec.ai_responses) >= 2:
-        metrics["interrupted_ai_spoken"] = rec.ai_responses[0].transcript
-        ok_non_empty = len(final_ai_text.strip()) >= 4
-        checks["recall_reply_present"] = ok_non_empty
-        if not ok_non_empty:
-            failures.append("Final spoken-only recall response was empty")
+    if spec.check_unspoken_spoiler and overlap_steps:
+        step = overlap_steps[0]
+        pattern = spec.steps[step.step_index].wait_for_ai_transcript_regex
+        # Include the audio actually emitted during the user's stop command.
+        cutoff = next((t for t in rec.barge_ins if t >= step.start_sec), step.end_sec)
+        spoken = "".join(t for at, t in rec.spoken_parts if at <= cutoff)
+        named = set(re.findall(pattern, spoken))
+        recalled = set(re.findall(pattern, final_ai_text))
+        metrics["spoken_sites"] = sorted(named)
+        metrics["recalled_sites"] = sorted(recalled)
+        checks["spoken_only_recall"] = bool(named) and recalled == named
+        if not checks["spoken_only_recall"]:
+            failures.append(f"Spoken sites {sorted(named)}, recalled {sorted(recalled)}")
 
     passed = all(checks.values()) if checks else True
     return CaseScore(
@@ -259,9 +294,17 @@ def write_suite_reports(
 
     total = len(scores)
     n_pass = sum(1 for s in scores if s.passed)
+    samples = [
+        t["ttfa_ms"] for score in scores if score.checks.get("scenario_completed")
+        for t in score.metrics["turn_timings"]
+        if t["trigger"] == "after_idle" and t["kind"] == "reply"
+    ]
+    stats = {f"p{q}": round(float(np.percentile(samples, q)), 1) if samples else None
+             for q in (50, 90, 95)}
     payload = {
         "eagerness": eagerness,
         "summary": {
+            "normal_ttfa_ms": {"count": len(samples), **stats},
             "total": total,
             "passed": n_pass,
             "failed": total - n_pass,
@@ -277,13 +320,15 @@ def write_suite_reports(
         "",
         f"**Overall: {n_pass} / {total} PASS ({n_pass / max(1, total) * 100:.1f}%)**",
         "",
+        f"Normal TTFA (ms, n={len(samples)}) — P50 {stats['p50']} / P90 {stats['p90']} / P95 {stats['p95']}",
+        "",
         "| ID | Cat | Title | Result | TTFA (ms) | Cut-in | BC | Barge-in | Notes |",
         "| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
     for s in scores:
         m = s.metrics
         res_str = "PASS" if s.passed else "FAIL"
-        ttfa_s = f"{m['ttfa_ms']:.0f}" if m.get("ttfa_ms") is not None else "-"
+        ttfa_s = f"{m['ttfa_ms']:.0f}" if m.get("ttfa_ms") is not None else m.get("ttfa_kind", "-")
         cut_s = str(m.get("premature_cut_ins", "-"))
         bc_s = str(m.get("bc_count", 0))
         bi_s = str(m.get("overlap_barge_in_count", "-"))

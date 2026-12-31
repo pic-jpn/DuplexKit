@@ -18,7 +18,7 @@ param(
     [int]$SpeechPort = 7860,
     [string]$Model = "",
     [string]$RefWav = "",
-    [string]$AsrModel = "nemotron-3.5-asr-streaming-0.6b-ja-dialogue",
+    [string]$AsrModel = "cohere-transcribe-2.0-nano",
     [switch]$Mock = $false,
     [switch]$KeepServicesRunning = $false
 )
@@ -59,6 +59,7 @@ function Resolve-Python {
 }
 
 $pyExe = Resolve-Python
+$env:DUPLEX_ASR_MODEL = $AsrModel
 $env:PYTHONPATH = $rootDir
 $env:KMP_DUPLICATE_LIB_OK = "TRUE"
 

@@ -105,6 +105,7 @@ class TurnProbeInput:
     enable_backchannel: bool = True
     vowel_stretch: bool = False
     vap_p_fut: float = 0.5
+    audio_stream: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,19 @@ class TurnPolicy:
                 ):
                     return TurnDecision("SPEAK", "silence_and_llm")
 
+        # Streaming audio can keep predicting WAIT on silent encoder chunks.
+        # Protect narrative pauses and require a longer pause when MaAI predicts HOLD.
+        # In narration a strong acoustic shift is common between sentences.
+        # Only accelerate stalled WAIT probes there, not ambiguous W/S votes.
+        if (inp.audio_stream and inp.vap_ready and inp.voiced_frames >= 6
+                and inp.p_i < 0.5 and (not in_long_monologue or inp.p_s < 0.15)):
+            shift = inp.vap_p_now >= 0.72 and inp.vap_p_fut >= 0.65
+            pause = 7 if shift else 13
+            if in_long_monologue:
+                pause = 19
+            if inp.silence_frames >= max(pause, prof.llm_fallback_sil_frames):
+                return TurnDecision("SPEAK", "audio_shift" if shift else "audio_sustained_pause")
+
         # 2. Pure noise / non-speech abort ([I])
         if (
             inp.p_i >= 0.90
@@ -226,17 +240,16 @@ class TurnPolicy:
         ):
             return TurnDecision("CANCEL", "ignore_noise")
 
-        # 3. Single-lane breath-pause backchannel:
-        #    Follows VAP theory (p_future < 0.52 = user retains future floor) & low P(S) < 0.10.
+        # 3. During a short pause a strong B vote can coexist with a small S vote.
         eff_cooldown = self.effective_bc_cooldown(eagerness)
-        in_breath_pause = 2 <= inp.silence_frames <= 15
+        in_breath_pause = 2 <= inp.silence_frames <= (6 if inp.audio_stream else 15)
         vap_user_keeps_floor = (not inp.vap_ready) or (inp.vap_p_fut < 0.52)
         if (
             inp.enable_backchannel
             and in_breath_pause
             and vap_user_keeps_floor
-            and inp.p_s < 0.10
-            and (inp.p_w + inp.p_b) >= 0.85
+            and inp.p_s < (0.20 if inp.audio_stream and inp.p_b >= .35 else .10)
+            and (inp.p_w + inp.p_b) >= (0.80 if inp.audio_stream else .85)
             and inp.p_b >= prof.bc_pb_threshold
             and inp.has_fresh_bc_segment
             and inp.turn_age_frames >= prof.bc_min_age_frames
@@ -247,6 +260,24 @@ class TurnPolicy:
             return TurnDecision("BACKCHANNEL", "breath_pause_pb")
 
         return TurnDecision("WAIT", "continue_listening")
+
+    @staticmethod
+    def narrative_boundary(p_s: float, p_i: float, vap_now: float, vap_future: float) -> bool:
+        # A projected handover inside narration is a possible clause boundary.
+        # Low VAP on both horizons often indicates a gap inside a phrase.
+        return p_s < 0.10 and p_i < 0.25 and vap_now >= 0.45 and vap_future >= 0.40
+
+    def acoustic_continuer(self, *, voiced: int, silence: int, since_bc: int, count: int,
+                           p_s: float, p_i: float, vap_now: float, vap_future: float,
+                           eagerness: Optional[str]) -> bool:
+        """One opportunity per breath, independent of encoder chunk boundaries."""
+        profile = self.profile(eagerness)
+        return (
+            silence == 3 and voiced >= max(90, profile.bc_min_voiced_frames)
+            and since_bc >= max(100, self.effective_bc_cooldown(eagerness))
+            and count < min(profile.bc_max_per_turn, 1 + voiced // 150)
+            and self.narrative_boundary(p_s, p_i, vap_now, vap_future)
+        )
 
     def should_safety_commit(
         self,
@@ -286,9 +317,16 @@ class TurnPolicy:
             # Never launch a ~1s blocking GPU prefetch while sil==0 (user still speaking);
             # doing so starves the next turn_push_probe() and causes sil=0 -> sil=28 TTFA spikes.
             return silence_frames >= 1 and p_s >= 0.35
-        return (silence_frames >= 1 and (p_s >= 0.16 or (p_s + p_b) >= 0.25)) or (
-            silence_frames == 0 and p_s >= 0.42
-        )
+        # Avoid speculative work on a likely continuer or mid-sentence vowel.
+        if not silence_frames:
+            return p_s >= 0.85 and vap_ready and vap_p_fut >= 0.60
+        if p_s >= 0.35:
+            return True
+        if not vap_ready:
+            return False
+        if voiced_frames >= 90:
+            return silence_frames >= 12
+        return silence_frames >= 8 or (silence_frames >= 2 and vap_p_fut >= 0.65)
 
     def is_overlap_user_finished(
         self,

@@ -478,6 +478,7 @@ class StreamingKVBrain:
         asr_model_dir: str = "",
         asr_backend: str = "speech_cpp",
         asr_endpoint: str = "",
+        asr_model: str = "",
         asr_language: str = "ja",
         force_text_audio: bool = True,
         enable_rolling_summary: bool = True,
@@ -553,7 +554,7 @@ class StreamingKVBrain:
             if resolved_asr_fn is None:
                 try:
                     ep = (asr_endpoint or DEFAULT_SPEECH_CPP_ASR_ENDPOINT).strip()
-                    self._asr_engine = SpeechCppASR(endpoint_url=ep, language=asr_language)
+                    self._asr_engine = SpeechCppASR(endpoint_url=ep, language=asr_language, model_name=asr_model)
                     resolved_asr_fn = self._asr_engine
                     self.asr_backend_name = "speech_cpp"
                     self.asr_model_name = self._asr_engine.detected_model
@@ -3174,6 +3175,7 @@ class StreamingKVBrain:
             enable_think_seq=config.thinker.enabled,
             asr_backend="speech_cpp",
             asr_endpoint=config.asr.resolved_endpoint_url(),
+            asr_model=config.asr.resolved_model(),
             asr_language=config.asr.language,
             force_text_audio=(not bool(mmproj)),
             enable_prosody=config.audio.enable_prosody,

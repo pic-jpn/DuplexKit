@@ -15,7 +15,10 @@ import urllib.parse
 import urllib.request
 from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
+
+from duplex_kit.audio.tts_timing import ClauseTiming, current_timing, start_wav
 
 try:
     import pymecari as _pymecari
@@ -300,7 +303,12 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
         conn_attr = "_bg_http_conn" if background else "_http_conn"
         eff_timeout = min(self.timeout_sec, 6.0) if background else self.timeout_sec
 
+        timing = current_timing()
+        if timing:
+            timing.mark("prepare")
         with lock:
+            if timing:
+                timing.mark("lock")
             last_exc: Optional[Exception] = None
             for _ in range(2):
                 try:
@@ -323,8 +331,17 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
                             conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         except OSError:
                             pass
+                    if timing:
+                        timing.mark("send")
                     resp = conn.getresponse()
-                    wav_bytes = resp.read()
+                    if timing:
+                        timing.mark("headers")
+                        first = resp.read(1)
+                        timing.mark("first_body")
+                        wav_bytes = first + resp.read()
+                        timing.mark("body", wav_bytes=len(wav_bytes))
+                    else:
+                        wav_bytes = resp.read()
                     if resp.status >= 400:
                         raise RuntimeError(f"TTS HTTP {resp.status}: {wav_bytes[:200]!r}")
                     return wav_bytes
@@ -610,6 +627,7 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         background: bool = False,
         seed_offset: int = 0,
     ) -> torch.Tensor:
+        timing = start_wav(len(text), background)
         del num_steps
         st = style or SpeechStyleDirective()
         st_name = st.style.strip().lower()
@@ -646,10 +664,15 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         if allow_cache:
             cached_wav = self._cache_get(cache_k)
             if cached_wav is not None:
-                if st.gain != 1.0:
-                    return torch.clamp(cached_wav * float(st.gain), -0.98, 0.98)
-                return cached_wav.clone()
+                if timing:
+                    timing.mark("lookup", cache="hit")
+                out = torch.clamp(cached_wav * float(st.gain), -0.98, 0.98) if st.gain != 1.0 else cached_wav.clone()
+                if timing:
+                    timing.finish(out, self.sample_rate)
+                return out
 
+        if timing:
+            timing.mark("lookup", cache="miss" if allow_cache else "off")
         is_qwentts_cpp = self.use_pcm_streaming and (eff_voice.lower() == "ai_jp")
         tts_input = _jp_text_to_hira(clean_text) if is_qwentts_cpp else clean_text
         payload_dict: dict[str, Any] = {
@@ -683,12 +706,17 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
 
         decoded_24k = self.normalizer.decode_wav_bytes(wav_bytes)
         cleaned_24k = self._clean_tts_tail_noise(decoded_24k, sample_rate=self.sample_rate)
+        if timing:
+            timing.mark("tail")
         base_wav_24k = self.normalizer.normalize_waveform(cleaned_24k)
+        if timing:
+            timing.mark("normalize")
         if allow_cache:
             self._cache_put(cache_k, base_wav_24k)
-        if st.gain != 1.0:
-            return torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98)
-        return base_wav_24k.clone()
+        out = torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98) if st.gain != 1.0 else base_wav_24k.clone()
+        if timing:
+            timing.finish(out, self.sample_rate)
+        return out
 
     def stream_clause(
         self,
@@ -953,6 +981,25 @@ class QueuedAudioFrame:
     is_backchannel: bool = False
     is_filler: bool = False
     clause_id: int = 0
+    timing: Optional[ClauseTiming] = None
+
+
+def trim_first_clause(wav: torch.Tensor, rate: int, timing: Optional[ClauseTiming] = None) -> torch.Tensor:
+    """Trim only a quiet prefix of a complete mono CPU waveform. Keep weak initial consonants."""
+    # Any peak above -70 dBFS stops the scan, even a single transient.
+    peaks = np.abs(wav[:rate // 2].numpy())
+    active = np.flatnonzero(peaks > 0.0003)
+    onset = int(active[0]) if active.size else None
+    cut = 0
+    if onset is not None and np.isfinite(peaks).all():
+        cut = min(rate * 320 // 1000, max(0, onset - rate * 48 // 1000))
+    if timing:
+        timing.data.update(
+            onset_ms=round(onset * 1000 / rate, 2) if onset is not None else None,
+            trimmed_ms=round(cut * 1000 / rate, 2),
+            removed_peak=float(peaks[:cut].max()) if cut else 0.0,
+        )
+    return wav[cut:]
 
 
 class StreamingVocalCordBuffer:
@@ -982,6 +1029,7 @@ class StreamingVocalCordBuffer:
     def reset(self) -> None:
         with self._lock:
             self.frame_queue: Deque[QueuedAudioFrame] = deque()
+            self.popped_timing: Optional[ClauseTiming] = None
             self.tail_overlap: Optional[torch.Tensor] = None
             self._stream_residual: torch.Tensor = torch.empty(0, dtype=torch.float32)
             self._pending_stream_text: str = ""
@@ -1225,8 +1273,14 @@ class StreamingVocalCordBuffer:
         is_filler: bool = False,
         seam_already_crossfaded: bool = False,
         is_stream_chunk: bool = False,
+        timing: Optional[ClauseTiming] = None,
+        first_clause: bool = False,
     ) -> None:
+        if timing:
+            timing.mark("ready_wait")
         wav = waveform_24k.detach().cpu().float().view(-1)
+        if first_clause and not (is_stream_chunk or is_backchannel or is_filler):
+            wav = trim_first_clause(wav, self.config.sample_rate, timing)
         if is_backchannel:
             if wav.numel() == 0:
                 return
@@ -1322,6 +1376,7 @@ class StreamingVocalCordBuffer:
                                 is_backchannel=prev_f.is_backchannel,
                                 is_filler=prev_f.is_filler,
                                 clause_id=prev_f.clause_id,
+                                timing=prev_f.timing,
                             )
 
             if not is_backchannel and pause_samples == 0 and is_stream_chunk:
@@ -1426,14 +1481,18 @@ class StreamingVocalCordBuffer:
                         is_backchannel=is_backchannel,
                         is_filler=is_filler,
                         clause_id=clause_id,
+                        timing=timing,
                     )
                 )
+            if timing:
+                timing.mark("enqueue", ahead=len(self.frame_queue) - num_frames)
 
     def pop_next_frame(self) -> Tuple[torch.Tensor, str, bool, bool]:
         """
         80msの次フレーム波形 `(1, 1, 1920)`、そのフレームで発声された文字断片、無音フラグ、相槌フラグを返す.
         """
         with self._lock:
+            self.popped_timing = None
             if not self.frame_queue:
                 self._provisional_duck_target = 1.0
                 self._provisional_duck_current = 1.0
@@ -1454,6 +1513,12 @@ class StreamingVocalCordBuffer:
                 return self._silent_frame, "", True, False
 
             item = self.frame_queue.popleft()
+            if item.timing and "ws_send_ms" not in item.timing.data:
+                self.popped_timing = item.timing
+                if "queue_ms" not in item.timing.data:
+                    item.timing.mark("queue")
+                else:
+                    item.timing.data["skipped_frames"] = item.timing.data.get("skipped_frames", 0) + 1
             if not item.is_backchannel and item.clause_id in self._clause_playback:
                 self._clause_playback[item.clause_id]["played_frames"] += 1
             if item.text_piece and not item.is_backchannel:
@@ -1617,6 +1682,6 @@ def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
         default_voice=config.speech_cpp_voice,
         sample_rate=config.sample_rate,
         send_style_instructions_with_ref=config.tts.send_style_instructions_with_ref,
-        asr_model=config.asr.model,
+        asr_model=config.asr.resolved_model(),
         use_pcm_streaming=use_pcm,
     )

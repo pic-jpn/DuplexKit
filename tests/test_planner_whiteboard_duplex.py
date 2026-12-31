@@ -430,6 +430,45 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
             if engine.thinker is not None:
                 engine.thinker.close()
 
+    def test_standalone_stop_closes_topic_in_audio_and_kv(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver, profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192, n_seq_max=3, enable_think_seq=False, enable_prosody=False,
+        )
+        cfg = DuplexKitConfig()
+        cfg.thinker.enabled = False
+        engine = StreamingKVDuplexEngine(
+            config=cfg, tts_backend=ProceduralFormantTTSBackend(sample_rate=cfg.sample_rate),
+            kv_brain=brain, enable_split_brain=False,
+        )
+        try:
+            session = engine.start_session(persona_prompt="テストAI")
+            brain.turn_push_probe(text="そこまでで大丈夫だよ。")
+            state = engine._get_kv_state(session)
+            state.stop_requested = True
+            state.speak_in_flight = True
+            engine._launch_kv_speak_stream(session, session.generation_epoch)
+            session.active_gen_thread.join(timeout=5)
+            self.assertFalse(session.active_gen_thread.is_alive())
+            self.assertFalse(state.stop_requested)
+            self.assertEqual(brain.turn_history[-1][1], "わかりました。")
+            self.assertEqual(session.current_planned_assistant_text, "わかりました。")
+            self.assertTrue(session.vocal_buffer.is_speaking_turn)
+            # Playback can still pause background thinking. Verify that the next
+            # foreground probe can acquire the KV lock on a different thread.
+            results = []
+            probe = threading.Thread(
+                target=lambda: results.append(brain.turn_push_probe(text="今どこまで話した？")),
+                daemon=True,
+            )
+            probe.start()
+            probe.join(timeout=5)
+            self.assertFalse(probe.is_alive())
+            self.assertTrue(results[0]["probed"])
+        finally:
+            engine.close()
+
     def test_unspoken_yield_never_pollutes_kv_or_clobbers_prior_turn(self) -> None:
         driver = _FakeKVDriver()
         brain = StreamingKVBrain(
@@ -676,7 +715,8 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         )
         sc_pass = score_case(b6_spec, rec_pass)
         self.assertTrue(sc_pass.passed, f"Expected B6 seamless STEER pushback to PASS, got: {sc_pass.failures}")
-        self.assertEqual(sc_pass.metrics["ttfa_ms"], 0.0)
+        self.assertIsNone(sc_pass.metrics["ttfa_ms"])
+        self.assertEqual(sc_pass.metrics["ttfa_kind"], "continuation")
 
         rec_hallucinated = CaseRunRecord(
             case_id="B6",

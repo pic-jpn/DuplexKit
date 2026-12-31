@@ -660,6 +660,8 @@ class DuplexAPIServer:
                 or in_active_turn_pause
             )
             if ai_active:
+                if step_res.tts_timing:
+                    step_res.tts_timing.mark("dispatch")
                 if active_response_id is None and not step_res.is_backchannel_frame:
                     active_response_id = _new_id("resp")
                     active_item_id = _new_id("item")
@@ -688,6 +690,9 @@ class DuplexAPIServer:
                         "is_backchannel": bool(step_res.is_backchannel_frame),
                     }
                 )
+                if step_res.tts_timing:
+                    step_res.tts_timing.mark("ws_send", frame=step_res.frame_index, response=active_response_id)
+                    step_res.tts_timing.emit("sent")
                 if step_res.text_piece:
                     active_transcript_parts.append(step_res.text_piece)
                     await ws.send_json(

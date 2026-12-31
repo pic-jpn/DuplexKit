@@ -11,6 +11,7 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
+from ..audio.tts_timing import ClauseTiming
 from ..config import DuplexKitConfig
 from ..llm.clause_parser import LLMStreamEvent, SpeechStyleDirective, strip_thinking_blocks
 from ..tts.zero_shot_tts import (
@@ -172,6 +173,7 @@ class FrameStepResult:
     user_asr_partial: Optional[str] = None
     ai_style_directive: Optional[SpeechStyleDirective] = None
     thought_board: Optional[Dict[str, Any]] = None
+    tts_timing: Optional[ClauseTiming] = None
 
 
 class BaseDuplexEngine:
