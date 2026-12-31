@@ -11,6 +11,21 @@ EVENTS = (
     (r"悲しかった|つらかった|辛かった", "そっか"),
 )
 
+COMPLETIONS = (
+    (r"(?:音声|声)を(?:文字|テキスト)に", "音声認識？"),
+    (r"(?:文字|テキスト)を(?:音声|声)に", "音声合成？"),
+    (r"(?:話しながら聞|同時に送受信|同時に話せ)", "全二重？"),
+    (r"(?:データ|ファイル)の(?:予備|控え|複製)", "バックアップ？"),
+)
+
+
+def clarification(text):
+    """Only intervene for two incompatible bounds on the same quantity."""
+    match = re.search(r"(\d{1,6})(円|人|分|個)以上[、,]?で?(\d{1,6})\2以下", text)
+    if match and int(match[1]) > int(match[3]):
+        return "上下限、逆ですか？"
+    return ""
+
 
 @dataclass
 class ConversationState:
@@ -20,12 +35,43 @@ class ConversationState:
     cue: str = ""
     reacted: bool = False
     last_thought: int = -100
+    pause_average: float = 3.0
+    feedback_frame: int = -100
+    style: str = ""
+    style_clauses: int = 0
+    suggested_word: str = ""
+    suggestion_context: str = ""
+
+    def suggest(self, context, word):
+        if (len(context) >= 6 and self.transcript.previous.startswith(context)
+                and word.upper() != "NONE" and word not in ("不明", "なし", "不要")
+                and re.fullmatch(r"[一-龥ァ-ヶーA-Za-z0-9]{2,10}", word)):
+            self.suggested_word = word
+            self.suggestion_context = context
+
+    def resumed(self, silence):
+        if 2 <= silence <= 12:
+            self.pause_average = 0.75 * self.pause_average + 0.25 * silence
+
+    def completion(self, silence, level):
+        if self.reacted or level == "low" or silence < max(2, round(self.pause_average) - (level == "high")):
+            return ""
+        text = self.transcript.previous[-48:]
+        if not re.search(r"(?:なんだっけ|何だっけ|名前が出てこない|何て言うんだっけ)[…ーなぁ]*$", text):
+            return ""
+        choices = [phrase for pattern, phrase in COMPLETIONS if re.search(pattern, text)]
+        if choices:
+            return choices[0] if len(choices) == 1 else ""
+        if self.suggested_word and self.transcript.previous.startswith(self.suggestion_context):
+            return self.suggested_word + "？"
+        return ""
 
     def observe(self, source, text):
         if source != self.source:
             self.source = source
             self.transcript = IncrementalTranscript()
             self.reacted = False
+            self.suggested_word = self.suggestion_context = ""
         stable = self.transcript.update(text)
         self.revision += 1
         self.cue = ""
@@ -36,10 +82,6 @@ class ConversationState:
                     self.cue = phrase
                     break
         return stable
-
-    feedback_frame: int = -100
-    style: str = ""
-    style_clauses: int = 0
 
     def feedback(self, text, frame):
         self.feedback_frame = frame

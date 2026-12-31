@@ -36,7 +36,9 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment, is_explicit_stop
-from duplex_kit.runtime.conversation import ConversationState, EVENTS, reaction_kind, reaction_plan
+from duplex_kit.runtime.conversation import (
+    COMPLETIONS, EVENTS, ConversationState, clarification, reaction_kind, reaction_plan,
+)
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
     TurnPolicy,
@@ -541,7 +543,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st.persona_neutral_bcs = list(neutral_list)
         if not phrases_list:
             phrases_list = ["はい", "ええ", "なるほど", "そうですね", "いいですね"]
-        phrases = tuple(dict.fromkeys(phrases_list + [word for _, word in EVENTS]))
+        phrases = tuple(dict.fromkeys(phrases_list + [word for _, word in EVENTS + COMPLETIONS] + ['上下限、逆ですか？']))
 
         def _warm() -> None:
             for ph in phrases:
@@ -561,6 +563,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         sess = self._sb_active_session
         if sess is not None and not sess.closed:
             sess.pending_events.put({"type": "thought_board", "board": board.to_ui_dict()})
+            if board.candidate and board.board_mode == "provisional":
+                with sess.state_lock:
+                    st = self._get_kv_state(sess)
+                    if st.turn_active and st.conversation.source == (False, st.turn_start_frame):
+                        st.conversation.suggest(board.transcript, board.candidate)
         plan_log = f" plan={board.plan.replace(chr(10), ' / ')!r}" if board.has_active_plan else ""
         print(
             f"[SplitBrain] 🧠 PROVISIONAL rev={board.revision} ({board.gen_ms:.0f}ms) "
@@ -627,16 +634,32 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     user_transcript=stable, acoustic_hint="AI発話中の反応",
                     source_voiced_frames=st.overlap_voiced_frames, idle_only=True)
             return
+        if (self.enable_listening_backchannel and self.split_brain_enabled and self.thinker is not None
+                and st.last_frame_idx - state.last_thought >= 12
+                and re.search(r"なんだっけ|何だっけ|名前が出て|なんて言う|何て言う|ほら、", text)):
+            state.last_thought = st.last_frame_idx
+            self.thinker.submit_provisional(
+                user_transcript=state.transcript.previous, acoustic_hint=st.sb_last_acoustic,
+                source_voiced_frames=st.turn_voiced_frames, idle_only=True)
+        question = clarification(stable)
+        if question and not state.reacted:
+            state.cue = question
         if (not state.cue or not self.enable_listening_backchannel
                 or st.turn_silence_frames or st.speak_in_flight or not st.turn_active):
             return
         level = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+        if question and level == "low":
+            return
+        self._offer_interjection(session, st, epoch, level, "clarify" if question else "semantic", state.cue)
+
+    def _offer_interjection(self, session, st, epoch, level, reason, phrase):
         profile = self.turn_policy.profile(level)
         if (st.turn_voiced_frames >= profile.bc_min_voiced_frames
                 and len(st.turn_bc_texts) < profile.bc_max_per_turn
-                and st.last_frame_idx - st.last_bc_frame >= self.turn_policy.effective_bc_cooldown(level)):
-            self._launch_kv_backchannel(session, st, epoch, reason="semantic",
-                                        pregenerated_text=state.cue)
+                and st.last_frame_idx - st.last_bc_frame >= (
+                    self.turn_policy.effective_bc_cooldown(level) + max(0, round(st.conversation.pause_average - 3))
+                )):
+            self._launch_kv_backchannel(session, st, epoch, reason=reason, pregenerated_text=phrase)
 
     def _trigger_split_brain_provisional(
         self,
@@ -644,7 +667,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st: _StreamingKVState,
         epoch: int,
     ) -> None:
-        if not self.split_brain_enabled or self.thinker is None or st.sb_asr_in_flight:
+        if st.sb_asr_in_flight:
             return
         pcm_snap = bytes(st.sb_pcm_16k)
         revisions = st.provisional_asr
@@ -670,12 +693,12 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             return
                     if transcript:
                         st.sb_last_transcript = transcript
-                if (transcript and self.thinker is not None
+                if (transcript and self.split_brain_enabled and self.thinker is not None
                         and getattr(self.thinker, '_in_process_brain', None) is None):
                     self.thinker.submit_provisional(
                         user_transcript=transcript,
                         acoustic_hint=acoustic_hint,
-                        source_voiced_frames=voiced_snap,
+                        source_voiced_frames=voiced_snap, idle_only=True,
                     )
             except Exception as exc:
                 print(f"[SplitBrain] provisional bridge error: {exc}", flush=True)
@@ -960,6 +983,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st.bc_in_flight = True
         candidate_frame = st.last_frame_idx
         candidate_turn = st.turn_start_frame
+        candidate_text = st.conversation.transcript.previous
         voiced = st.turn_voiced_frames
         emitted_copy = list(st.turn_bc_texts)
 
@@ -993,10 +1017,12 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         or session.vocal_buffer.is_speaking
                         or st.turn_start_frame != candidate_turn
                         or st.last_frame_idx - candidate_frame > 4
-                        or (reason == "semantic" and (
+                        or (reason in ("semantic", "clarify") and (
                             st.conversation.cue != bc_text or st.turn_silence_frames
                             or st.conversation.reacted))
-                        or (reason != "semantic" and (
+                        or (reason == "completion" and (
+                            st.conversation.reacted or st.conversation.transcript.previous != candidate_text))
+                        or (reason not in ("semantic", "clarify") and (
                             st.turn_voiced_frames != voiced or not st.turn_silence_frames))
                     ):
                         return
@@ -1023,7 +1049,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         pause_after_sec=0.0,
                         is_backchannel=True,
                     )
-                    if reason == 'semantic':
+                    if reason in ('semantic', 'clarify', 'completion'):
                         st.conversation.reacted = True
                     st.last_bc_frame = st.last_frame_idx
                     st.last_bc_tier = bc_tier
@@ -3008,6 +3034,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.stop_resumed = True
                         st.last_asr_text = ""
                     st.last_user_activity_ts = time.monotonic()
+                    if st.turn_active:
+                        st.conversation.resumed(st.turn_silence_frames)
                     st.turn_silence_frames = 0
                     st.turn_eos_flushed = False
                     # Smoothly soft-duck any currently playing overlapping backchannel so user speech stays foregrounded
@@ -3020,6 +3048,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.turn_active = True
                         st.stop_requested = st.stop_resumed = False
                         st.turn_start_frame = frame_idx
+                        st.sb_turn_started = False
                         st.turn_last_p_w = st.turn_last_p_s = st.turn_last_p_b = 0.0
                         st.turn_voiced_frames = 0
                         st.turn_consec_speak_hits = 0
@@ -3042,6 +3071,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.spec_prefetch_epoch += 1
                 elif st.turn_active:
                     st.turn_silence_frames += 1
+                    if (self.enable_listening_backchannel and 2 <= st.turn_silence_frames <= 7
+                            and st.conversation.source == (False, st.turn_start_frame)
+                            and not st.bc_in_flight and not st.speak_in_flight):
+                        level = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+                        phrase = st.conversation.completion(st.turn_silence_frames, level)
+                        if phrase:
+                            self._offer_interjection(session, st, epoch, level, "completion", phrase)
                     if st.turn_silence_frames == 1:
                         st.trace.emit("silence", frame=frame_idx, voiced_ns=st.voiced_ns)
                     st.turn_chunk_frames.append(f1d)
@@ -3125,7 +3161,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     st.turn_chunk_frames.clear()
                     st.turn_probe_in_flight = True
                     turn_age = frame_idx - st.turn_start_frame
-                    if self.split_brain_enabled and self.thinker is not None:
+                    if ((self.split_brain_enabled and self.thinker is not None)
+                            or (streaming and self._sb_asr is not None and self.enable_listening_backchannel)):
                         if not st.sb_turn_started:
                             st.sb_turn_started = True
                             st.provisional_asr = IncrementalTranscript()
@@ -3134,7 +3171,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.sb_last_prov_voiced = 0
                             st.sb_pause_prov_fired = False
                             self._sb_prosody.reset_turn()
-                            self.thinker.begin_user_turn()
+                            if self.split_brain_enabled and self.thinker is not None:
+                                self.thinker.begin_user_turn()
                         pcm16_b = _pcm_24k_to_16k_f32_bytes(chunk, gain=self._compute_mic_gain(session, chunk))
                         if pcm16_b:
                             st.sb_pcm_16k.extend(pcm16_b)

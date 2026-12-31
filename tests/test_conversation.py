@@ -52,3 +52,34 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("未発話", plan)
         self.assertIn("二つ目", plan)
         self.assertFalse(reaction_plan("止めて", "一つ目", "二つ目"))
+
+    def test_completion_waits_for_personal_pause(self):
+        state = ConversationState()
+        state.observe((False, 3), "ほら音声を文字にするやつ、なんだっけ")
+        self.assertFalse(state.completion(2, "medium"))
+        self.assertEqual(state.completion(3, "medium"), "音声認識？")
+        self.assertFalse(state.completion(6, "low"))
+        state.resumed(11)
+        self.assertFalse(state.completion(3, "medium"))
+        self.assertEqual(state.completion(5, "medium"), "音声認識？")
+        state.observe((False, 3), "音声を文字にするやつ、なんだっけ、思い出した")
+        self.assertFalse(state.completion(6, "medium"))
+
+    def test_model_candidate_must_match_context(self):
+        from duplex_kit.llm.thought_board import parse_thought_board
+        state = ConversationState()
+        text = "東京の赤い塔の名前なんだっけ"
+        state.observe((False, 1), text)
+        board = parse_thought_board("[candidate] 東京タワー\n[intent] recall", transcript=text)
+        state.suggest(text, "長文です。")
+        self.assertFalse(state.completion(4, "medium"))
+        state.suggest(board.transcript, board.candidate)
+        self.assertEqual(state.completion(4, "medium"), "東京タワー？")
+        state.observe((False, 1), "大阪の塔の名前なんだっけ")
+        self.assertFalse(state.completion(4, "medium"))
+
+    def test_clarification_checks_units_and_order(self):
+        from duplex_kit.runtime.conversation import clarification
+        self.assertTrue(clarification("500円以上で300円以下"))
+        self.assertFalse(clarification("300円以上で500円以下"))
+        self.assertFalse(clarification("500円以上で3人以下"))

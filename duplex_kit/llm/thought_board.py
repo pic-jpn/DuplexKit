@@ -36,7 +36,7 @@ THINKER_SYSTEM_PROMPT = """あなたはリアルタイム全二重音声対話AI
 5. 直前のAI発話が途中で中断されている場合、声に出した部分だけを既出として記録し、未発話の続きを既出扱いしないこと。
 6. 余計な前置き・挨拶・マークダウン記号・思考過程（`<think>` 等）は一切出力せず、指定タグのみを出力すること。"""
 
-_TAG_LINE_RE = re.compile(r"^\s*\[(transcript|acoustic|summary|intent|facts|steer|plan)\]\s*(.*)$", re.IGNORECASE)
+_TAG_LINE_RE = re.compile(r"^\s*\[(transcript|acoustic|summary|intent|facts|steer|plan|candidate)\]\s*(.*)$", re.IGNORECASE)
 _CONFIDENCE_RE = re.compile(r"\b(high|mid|low|unknown)\b", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(
     r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)",
@@ -64,6 +64,7 @@ class ThoughtBoard:
     gen_ms: float = 0.0
     model_name: str = ""
     raw_output: str = ""
+    candidate: str = ""
 
     @property
     def has_active_facts(self) -> bool:
@@ -233,6 +234,7 @@ def parse_thought_board(
         gen_ms=gen_ms,
         model_name=model_name,
         raw_output=cleaned,
+        candidate=" ".join(sections.get("candidate", [])).strip(),
     )
 
 
@@ -625,11 +627,14 @@ class SplitBrainThinker:
     def _build_user_prompt(self, job: _ThinkJob, committed_snap: ThoughtBoard) -> str:
         ctx = committed_snap.to_compact_context()
         if job.mode == "provisional":
+            suggestion = ""
+            if re.search(r"なんだっけ|何だっけ|名前が出て|なんて言う|何て言う|ほら、", job.user_transcript):
+                suggestion = "最初に[candidate] 言葉を探している場合だけ確実な候補の名詞一語（10文字以内、不明なら NONE）を出力。\n"
             return (
                 f"これまでの確定ボード:\n{ctx}\n\n"
                 f"【発話中のユーザー音声（暫定書き起こし）】\n{job.user_transcript}\n"
                 f"【観測された声の特徴】{job.acoustic_hint}\n\n"
-                "以下の4項目を簡潔に出力してください:\n"
+                f"{suggestion}以下の4項目を簡潔に出力してください:\n"
                 "[intent] 現時点の目的・条件・関心（末尾に確信度: high / mid / low / unknown）\n"
                 "[facts] 表のAIが答えるための具体的な固有名詞・知識・要点（60文字以内。不要・途中切れなら NONE）\n"
                 "[steer] 表の応答AIへの1行方針メモ（45文字以内。不要・根拠弱なら NONE）\n"
