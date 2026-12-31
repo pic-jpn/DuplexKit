@@ -148,6 +148,12 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(data.kwargs["parse_special"])
         self.assertTrue(suffix.kwargs["parse_special"])
 
+        brain._feeder.push_and_sync.return_value = (10, 1, {})
+        brain.driver.get_logits_subset.side_effect = [{1: 0, 2: 10, 3: 0, 4: 0}]
+        result = brain.overlap_push_probe(partial_transcript="あの")
+        self.assertEqual(result["action"], "HOLD")
+        self.assertIn("途中までの発話", brain.driver.tokenize.call_args_list[-2].args[0])
+
         brain.driver.get_logits_subset.side_effect = RuntimeError("probe failed")
         brain.driver.seq_rm.reset_mock()
         with self.assertRaises(RuntimeError):
@@ -216,6 +222,9 @@ class ConversationTests(unittest.TestCase):
         state.observe((False, 5), "予定を変更したい")
         from duplex_kit.llm.listener import response_memo
         self.assertEqual(response_memo(state, 5, "メモ"), "メモ")
+        state.reacted = True
+        self.assertIn("後半", response_memo(state, 5, ""))
+        self.assertEqual(response_memo(state, 6, "メモ"), "メモ")
         state.clarification = "どちらの日付ですか？"
         self.assertIn(state.clarification, response_memo(state, 5, ""))
         self.assertEqual(response_memo(state, 6, "メモ"), "メモ")

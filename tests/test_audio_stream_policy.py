@@ -93,6 +93,13 @@ class StreamingAudioTests(unittest.TestCase):
         self.assertEqual(self.action(p_i=1, p_w=0), "WAIT")
         self.assertEqual(self.action(vap_p_now=.2, silence_frames=13), "SPEAK")
 
+    def test_listener_can_prepare_early_without_taking_the_floor(self):
+        args = dict(voiced_frames=100, silence_frames=7, p_w=.98, p_b=0, p_s=.02,
+                    is_text_only=False, vap_ready=True, vap_p_fut=.3)
+        self.assertFalse(self.policy.should_prefetch_first_clause(**args))
+        self.assertTrue(self.policy.should_prefetch_first_clause(**args, listener_reacted=True))
+        self.assertEqual(self.action(voiced_frames=100, silence_frames=7, first_clause_ready=True), "WAIT")
+
     def test_ready_clause_shortens_sustained_wait_without_cutting_short_pauses(self):
         for length, boundary in ((50, 9), (100, 12)):
             base = dict(voiced_frames=length, vap_p_now=.2, vap_p_fut=.3, first_clause_ready=True)

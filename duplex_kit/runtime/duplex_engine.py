@@ -256,11 +256,12 @@ class InProcessKVBrainClient:
         text: Optional[str] = None,
         user_finished: bool = False,
         final_transcript: str = "",
+        partial_transcript: str = "",
     ) -> Dict[str, Any]:
         raw = pcm_f32_bytes if pcm_f32_bytes is not None else (base64.b64decode(pcm_f32_b64) if pcm_f32_b64 else b"")
         return self.brain.overlap_push_probe(
             pcm_f32_bytes=raw, text=text, user_finished=bool(user_finished),
-            final_transcript=final_transcript,
+            final_transcript=final_transcript, partial_transcript=partial_transcript,
         )
 
     def overlap_steer_stream(self, max_tokens: int = 120, temperature: float = 0.35) -> Iterator[Dict[str, Any]]:
@@ -1122,6 +1123,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             voiced_frames=st.turn_voiced_frames, silence_frames=st.turn_silence_frames,
             p_w=st.turn_last_p_w, p_b=st.turn_last_p_b, p_s=st.turn_last_p_s,
             is_text_only=text_only, vap_p_fut=future, vap_ready=ready,
+            listener_reacted=(st.conversation.source == (False, st.turn_start_frame)
+                              and st.conversation.reacted),
         ):
             return
         st.prefetch_attempt_frame = st.prefetch_wait_frame
@@ -2024,6 +2027,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         overlap_start = st.overlap_start_frame
         voiced_at_probe = st.overlap_voiced_frames
         final_audio = list(st.overlap_pcm_history) if user_finished else []
+        partial = ""
+        if not user_finished and voiced_at_probe - st.stop_probe.sampled_voiced <= 8:
+            partial = st.stop_probe.transcript.stable
 
         def _ov_worker() -> None:
             try:
@@ -2041,6 +2047,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         print(f"[StreamingKV] overlap ASR error: {exc}", flush=True)
                 res = self.kv_client.overlap_push_probe(
                     pcm_f32_bytes=pcm_bytes, user_finished=user_finished, final_transcript=transcript,
+                    partial_transcript=partial,
                 )
                 if not res.get("probed"):
                     return

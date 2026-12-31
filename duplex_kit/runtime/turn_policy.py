@@ -312,6 +312,7 @@ class TurnPolicy:
         is_text_only: bool = True,
         vap_p_fut: float = 0.5,
         vap_ready: bool = False,
+        listener_reacted: bool = False,
     ) -> bool:
         """Whether to speculatively prefetch the 1st clause ahead of final turn commit."""
         if voiced_frames < 6:
@@ -328,7 +329,9 @@ class TurnPolicy:
         if not vap_ready:
             return False
         if voiced_frames >= 90:
-            return silence_frames >= 12
+            # Once the listener has responded it will not contend for synthesis
+            # again during this utterance. Prepare earlier but keep the floor.
+            return silence_frames >= (7 if listener_reacted else 12)
         return silence_frames >= 6 or (silence_frames >= 2 and vap_p_fut >= 0.65)
 
     def is_overlap_user_finished(

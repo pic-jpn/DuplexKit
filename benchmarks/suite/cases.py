@@ -500,6 +500,7 @@ def _listener_step(text: str, *, overlap: bool = False) -> TurnStep:
     return TurnStep(
         trigger="during_ai_speech" if overlap else "after_idle",
         delay_sec=1.4 if overlap else 0.6,
+        response_timeout_sec=55.0 if overlap else 14.0,
         segments=(UtteranceSegment(text),),
     )
 

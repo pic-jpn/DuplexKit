@@ -2299,7 +2299,7 @@ class StreamingKVBrain:
                 f"[memo: {spoken_ground}{dir_clean}\n"
                 "未紹介の案を選ばれたら未紹介と伝える。方針や思考は口にせず、本人への自然な返答だけを話す。]\n"
                 f"{u_clean}\n"
-                "（関連質問ならまず一言で答え、続けて元の依頼の残りを話してください。説明の変更なら了承や前置きは省き、指定どおりの答えだけを話してください。）"
+                "（「はい」「承知しました」や説明の予告は不要。最初の語から具体的に答えてください。横質問なら一言で答えて元の依頼の続きまで、変更なら新しい指定の長さで結論だけを今すぐ話してください。）"
             )
 
             pstr = (
@@ -2763,6 +2763,7 @@ class StreamingKVBrain:
         text: Optional[str] = None,
         user_finished: bool = False,
         final_transcript: str = "",
+        partial_transcript: str = "",
     ) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
@@ -2792,8 +2793,9 @@ class StreamingKVBrain:
                 return res_empty
 
             probe = self.probe_tokens
-            if user_finished and final_transcript:
-                # Isolate final ASR from the provisional audio turn. This entire
+            transcript = final_transcript if user_finished else partial_transcript
+            if transcript:
+                # Isolate ASR from the provisional audio turn. This entire
                 # exchange is temporary and rolled back with the probe logits.
                 boundary = (
                     self.profile.audio_close(self.support_stream) + self.profile.user_suffix
@@ -2803,7 +2805,10 @@ class StreamingKVBrain:
                 question = (
                     "発話終了。確定発話を分類。[Y]完全な停止・別件、[C]相槌や感想のみ、"
                     "[T]関連質問・選択・話し方の調整。今の説明の長さを変える要望も[T]。\n"
-                    f"確定発話「{final_transcript[-160:]}」"
+                    f"確定発話「{transcript[-160:]}」"
+                    if user_finished else
+                    "まだ話の途中。明確な制止や話題変更なら[Y]、関連した要望なら[T]、"
+                    f"相槌なら[C]、未確定なら[H]。途中までの発話「{transcript[-160:]}」"
                 )
                 probe = (
                     self.driver.tokenize(boundary, add_special=False, parse_special=True)

@@ -26,8 +26,13 @@ def parse_listener_output(raw: str):
 
 
 def response_memo(state, start, memo):
-    if state.source != (False, start) or not state.clarification:
+    if state.source != (False, start):
         return memo
+    if not state.clarification:
+        if not state.reacted:
+            return memo
+        return ("すでに短く反応した。相手の発話の後半まで聞いて、"
+                "その後の依頼や希望があれば具体的に答える。単語の復唱で終わらない。\n" + memo)
     return (f"聴取中に条件の矛盾に気づき「{state.clarification}」と質問した。"
             "その後の発話でも矛盾が解消していなければ、両立できない理由と確認の質問だけを一文で述べ、"
             "そこで返事を待つこと。両立可能と仮定したり、先に提案を進めたりしない。"
