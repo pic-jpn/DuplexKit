@@ -23,3 +23,19 @@ def parse_listener_output(raw: str):
     if not phrase.isprintable() or any(c in phrase for c in "<>|[]"):
         return None
     return tag, phrase
+
+
+def response_memo(state, start, memo):
+    if state.source != (False, start) or not state.clarification:
+        return memo
+    return (f"聴取中に条件の矛盾に気づき「{state.clarification}」と質問した。"
+            "その後の発話でも矛盾が解消していなければ、両立できない理由と確認の質問だけを一文で述べ、"
+            "そこで返事を待つこと。両立可能と仮定したり、先に提案を進めたりしない。"
+            + memo)
+
+
+def reaction_context(onset, spoken):
+    return (f"反応開始時に聞こえたのは「{onset[-80:]}」まで。現在の再生済み末尾は「{spoken[-80:]}」。"
+            "相手が何を求めているか文脈から判断し、挨拶や既出の文を繰り返さない。"
+            "関連する質問にはまず直接答え、未完の説明は必要なら具体的な続きから再開。"
+            "説明の長さや難しさは最新の要望に合わせる。")

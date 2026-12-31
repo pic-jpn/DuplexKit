@@ -36,8 +36,8 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment, is_explicit_stop
-from duplex_kit.llm.listener import parse_listener_output
-from duplex_kit.runtime.conversation import ConversationState, reaction_kind, reaction_plan
+from duplex_kit.llm.listener import parse_listener_output, reaction_context, response_memo
+from duplex_kit.runtime.conversation import ConversationState
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
     TurnPolicy,
@@ -255,9 +255,13 @@ class InProcessKVBrainClient:
         pcm_f32_bytes: Optional[bytes] = None,
         text: Optional[str] = None,
         user_finished: bool = False,
+        final_transcript: str = "",
     ) -> Dict[str, Any]:
         raw = pcm_f32_bytes if pcm_f32_bytes is not None else (base64.b64decode(pcm_f32_b64) if pcm_f32_b64 else b"")
-        return self.brain.overlap_push_probe(pcm_f32_bytes=raw, text=text, user_finished=bool(user_finished))
+        return self.brain.overlap_push_probe(
+            pcm_f32_bytes=raw, text=text, user_finished=bool(user_finished),
+            final_transcript=final_transcript,
+        )
 
     def overlap_steer_stream(self, max_tokens: int = 120, temperature: float = 0.35) -> Iterator[Dict[str, Any]]:
         return self.brain.overlap_steer_stream(max_tokens=max_tokens, temperature=temperature)
@@ -1336,7 +1340,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 res = self.kv_client.turn_prefetch_first_clause(
                     recent_bc=recent_bc,
                     temperature=self.config.llm_temperature,
-                    steer_memo=st.conversation.response_memo(st.turn_start_frame, steer_memo),
+                    steer_memo=response_memo(st.conversation, st.turn_start_frame, steer_memo),
                 )
                 raw_clause = str(res.get("first_clause", "")).strip()
                 trace.emit("generated", spec=spec_epoch, chars=len(raw_clause))
@@ -1418,7 +1422,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 live.style_clauses -= 1
                 style = SpeechStyleDirective.from_name(live.style, user_tension=style.user_tension)
                 if pause_after_sec > 0:
-                    pause_after_sec *= 1.25 if live.style == "gentle" else 0.8
+                    pause_after_sec *= style.pause_after_sec / SpeechStyleDirective.from_name("natural").pause_after_sec
         clean_t = text.strip()
         if clean_t:
             print(f"[TTS-Clause] text={clean_t!r} pause={pause_after_sec:.2f}s", flush=True)
@@ -1767,7 +1771,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 recent_bc=recent_bc,
                 prefill_text=acknowledgement or prefill_text,
                 prefill_is_complete=bool(acknowledgement) or prefill_is_complete,
-                steer_memo=st_init.conversation.response_memo(st_init.turn_start_frame, steer_memo_now),
+                steer_memo=response_memo(st_init.conversation, st_init.turn_start_frame, steer_memo_now),
                 throttle_fn=throttle_fn,
                 fallback_user_text=sb_turn_transcript,
                 initial_style_tag="" if prefill_text else preinject_style_tag,
@@ -2211,34 +2215,27 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             try:
                 if is_first:
                     self.kv_client.overlap_begin(ai_spoken=spoken_so_far, ai_remaining=remaining)
+                # Final audio may add no encoder rows. Supply its transcript to
+                # the same overlap model before selecting the action.
+                transcript = ""
+                if final_audio and self.active_input_mode != "text_only" and self._sb_asr is not None:
+                    try:
+                        wav = _resample_24k_to_16k_antialias(torch.cat(final_audio, dim=0))
+                        audio = wav.contiguous().cpu().numpy().astype("float32").tobytes()
+                        transcript = (self._sb_asr.transcribe_pcm_f32(audio, 16000) or "").strip()
+                    except Exception as exc:
+                        print(f"[StreamingKV] overlap ASR error: {exc}", flush=True)
                 res = self.kv_client.overlap_push_probe(
-                    pcm_f32_bytes=pcm_bytes,
-                    user_finished=user_finished,
+                    pcm_f32_bytes=pcm_bytes, user_finished=user_finished, final_transcript=transcript,
                 )
-                # A short final chunk can end before the next KV audio row.
                 has_decision = bool(res.get("probed"))
-                if not has_decision and not (
-                    user_finished and final_audio and self.active_input_mode == "audio_stream"
-                    and res.get("n_rows") == 0 and not res.get("kv_full")
-                ):
+                if not has_decision and not (user_finished and res.get("n_rows") == 0 and not res.get("kv_full")):
                     return
                 action = str(res.get("action", "CONTINUE"))
                 p_c = float(res.get("p_c", 0.0))
                 p_y = float(res.get("p_y", 0.0))
                 p_int = float(res.get("p_int", 0.0))
-                asr_text = str(res.get("asr_text", "") or "").strip()
-
-                # The audio classifier can label even a clear stop as CONTINUE.
-                # Check every completed streaming overlap, never interim audio.
-                if (final_audio and not asr_text and self._sb_asr is not None
-                        and (self.active_input_mode == "audio_stream"
-                             or (action == "STEER" and self.active_input_mode != "text_only"))):
-                    try:
-                        wav = _resample_24k_to_16k_antialias(torch.cat(final_audio, dim=0))
-                        audio = wav.contiguous().cpu().numpy().astype("float32").tobytes()
-                        asr_text = (self._sb_asr.transcribe_pcm_f32(audio, 16000) or "").strip()
-                    except Exception as exc:
-                        print(f"[StreamingKV] overlap ASR error: {exc}", flush=True)
+                asr_text = transcript or str(res.get("asr_text", "") or "").strip()
 
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch or not st.overlap_active:
@@ -2249,7 +2246,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     if user_finished and (st.overlap_silence_frames == 0 or st.overlap_voiced_frames != voiced_at_probe):
                         st.overlap_final_probed = False
                         return
-                    if not has_decision and not is_explicit_stop(asr_text) and not reaction_kind(asr_text):
+                    if not has_decision and not is_explicit_stop(asr_text):
                         if st.stop_probe.pending:
                             st.stop_probe.pending = False
                             session.vocal_buffer.set_provisional_duck(False)
@@ -2271,11 +2268,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                 {"type": "user_overlap_transcript", "text": cur_asr, "final": True}
                             )
 
-                    if user_finished and asr_text and not is_explicit_stop(asr_text):
-                        st.conversation.feedback(asr_text, st.last_frame_idx)
-                        kind = reaction_kind(asr_text)
-                        if kind and (action != "YIELD" or kind == "aside"):
-                            action = "STEER"
+                    if user_finished and action in ("CONTINUE", "STEER"):
+                        st.conversation.feedback(st.last_frame_idx, style=res.get("style", ""))
                     st.overlap_last_action = action
                     fin_tag = " [FINAL]" if user_finished else ""
                     asr_log = f" asr={cur_asr!r}" if cur_asr else ""
@@ -2472,53 +2466,19 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 if _is_cancelled():
                     return
 
-                # 2. Immediately record a deterministic whiteboard directive BEFORE Phase 1/2 so
-                #    even if seq_id=2 replan takes >1.2s (or a follow-up YIELD interrupts mid-merge),
-                #    the Talker ALWAYS knows what was already spoken, what the user reacted to,
-                #    and that remaining/unspoken options MUST be skipped.
                 st_merge = self._get_kv_state(session)
-                feedback_plan = reaction_plan(user_reaction, committed_spoken, discarded_remaining)
-                onset_clean = (onset_spoken or "").strip()
-                has_onset_drift = bool(
-                    onset_clean
-                    and committed_spoken
-                    and committed_spoken.startswith(onset_clean)
-                    and (len(committed_spoken) - len(onset_clean)) >= 5
-                )
-                if has_onset_drift:
-                    onset_tail = onset_clean[-80:]
-                    drift_tail = committed_spoken[len(onset_clean) :].strip()[:60]
-                    immediate_directive = (
-                        f"方針: ユーザーが反応「{user_reaction}」を言い始めた時点の直前発話は「{onset_tail}」まで"
-                        f"（※「それ」「いいね」等の指示対象はこちら）。"
-                        f"もし「{onset_tail}」にまだ出ていない案や具体名への先走り反応なら、話したふりをせず「まだお話ししていませんよ」等と軽くツッコミを入れてから改めて案内すること。"
-                        f"すでに話した対象への反応なら、反応中に続けて流れた「{drift_tail}」や未発話の残り案には移らず、「{onset_tail}」を最優先で深掘り・応答すること。"
-                    )
-                else:
-                    spoken_tail = committed_spoken[-80:] if committed_spoken else "（未発話）"
-                    skip_note = (
-                        "未発話の残り案や第二案・第三案には進まずスキップすること。"
-                        if discarded_remaining
-                        else "別の案や次の話題には移らず、ユーザーが興味を示した対象だけに応えること。"
-                    )
-                    immediate_directive = (
-                        f"方針: 実際に声に出したのは「{spoken_tail}」まで。"
-                        f"ユーザー反応「{user_reaction}」がまだ声に出していない案や具体名への先走り反応なら、"
-                        "話したふりを絶対にせず「まだお話ししていませんよ」等と軽くツッコミを入れてから改めて案内すること。"
-                        f"すでに声に出した内容への反応なら、その対象に絞って深掘り・応答し、{skip_note}"
-                    )
+                onset_clean = (onset_spoken or committed_spoken).strip()
+                immediate_directive = reaction_context(onset_clean, committed_spoken)
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch:
                         return
-                    if feedback_plan:
-                        immediate_directive = feedback_plan
                     session.current_planned_assistant_text = committed_spoken
                     st_merge.active_reaction_directive = immediate_directive
 
                 # Phase 1: Optional 1-clause reaction bridge on Talker (seq_id=0) + seq_rm rollback.
                 # Controlled independently by `enable_reaction_bridge` (NOT `enable_listening_backchannel`);
                 # when skipped, Phase 2 (`turn_plan_continue_stream`) performs the seq_rm rollback directly.
-                if self.enable_reaction_bridge and not feedback_plan:
+                if self.enable_reaction_bridge:
                     bres = self.kv_client.turn_reaction_bridge(
                         spoken_text=committed_spoken,
                         user_reaction=user_reaction,
@@ -2540,7 +2500,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
                 # 3. Launch Planner replan conditioned on `bridge_text` so Phase 2 NEVER contradicts
                 #    Phase 1, running on GPU while TTS synthesizes & plays the current clause + bridge!
-                if not feedback_plan and self.split_brain_enabled and self.thinker is not None:
+                if self.split_brain_enabled and self.thinker is not None:
                     _, replan_done_ev, replan_holder = self.thinker.submit_replan(
                         user_reaction=user_reaction,
                         ai_spoken=committed_spoken,
@@ -2589,7 +2549,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         if snap_b is not None and snap_b.board_mode == "replan":
                             board_out = snap_b
                     if board_out is not None:
-                        plan_directive = board_out.to_plan_directive()
+                        plan_directive = immediate_directive + "\n" + board_out.to_plan_directive()
                         with session.state_lock:
                             st_merge.active_reaction_directive = plan_directive
                         print(

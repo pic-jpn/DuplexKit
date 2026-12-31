@@ -1,6 +1,5 @@
 """Session-local cues. Call under the audio session lock."""
 from dataclasses import dataclass, field
-import re
 
 from duplex_kit.runtime.text_cues import IncrementalTranscript
 
@@ -63,23 +62,10 @@ class ConversationState:
             return frame - self.listener_frame <= 10
         return silence < 9 and frame - self.listener_frame <= 6
 
-    def response_memo(self, start, memo):
-        if self.source != (False, start) or not self.clarification:
-            return memo
-        return (f"聴取中に条件の矛盾に気づき「{self.clarification}」と質問した。"
-                "その後の発話でも矛盾が解消していなければ、両立できない理由と確認の質問だけを一文で述べ、"
-                "そこで返事を待つこと。両立可能と仮定したり、先に提案を進めたりしない。"
-                + memo)
-
-    def feedback(self, text, frame):
+    def feedback(self, frame, *, style):
         self.feedback_frame = frame
-        self.style_clauses = 2
-        if re.fullmatch(r"(?:うん){2,}[、。！!]*", text):
-            self.style = "cheerful"
-        elif reaction_kind(text) == "clarify":
-            self.style = "gentle"
-        else:
-            self.style = ""
+        self.style = style
+        self.style_clauses = 2 if style else 0
 
     def horizon(self, ceiling, frame, overlapping):
         if overlapping:
@@ -87,27 +73,3 @@ class ConversationState:
         if frame - self.feedback_frame < 25:
             return min(ceiling, 0.85)
         return ceiling
-
-
-def reaction_kind(text):
-    clean = re.sub(r"[\s、。！？!?]", "", text)
-    if re.fullmatch(r"(?:えっ?|どういうこと|もう一度|よくわからない|ゆっくり話して)", clean):
-        return "clarify"
-    if re.fullmatch(r"(?:そこは|それは|もう)?(?:知ってる|わかってる|分かってる|飛ばして|要点だけ)", clean):
-        return "shorten"
-    if re.match(r"^(?:ちなみに|因みに|その前に一つ|ついでに)", clean) and (
-            text.endswith(("?", "？")) or clean.endswith(("ですか", "ますか", "なの", "いくら"))):
-        return "aside"
-    return ""
-
-
-def reaction_plan(text, spoken, remaining):
-    kind = reaction_kind(text)
-    if kind == "aside":
-        return (f"横質問に短く答え、解決したら「{spoken[-60:]}」の続きに戻る。"
-                f"未発話の下書き（既出扱い禁止）「{remaining[:100]}」。重複せず必要な部分だけ再開。")
-    if kind == "clarify":
-        return "直前の説明を一段やさしく短く言い換え、理解を確認する。"
-    if kind == "shorten":
-        return "既知の説明は省き、まだ伝えていない要点だけを一文で話す。"
-    return ""

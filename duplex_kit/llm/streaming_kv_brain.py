@@ -209,12 +209,12 @@ AIが現在発話している最中に、ユーザーの音声がリアルタイ
 AIがすでに話した内容と、これから話す予定の内容、そして入ってきたユーザー音声をもとに、AIがそのまま話を続けるべきか、今の文節の直後から軌道修正すべきか、即座に話を止めてユーザーに譲るべきかを先頭1文字タグで判定してください。
 
 タグの定義:
-- [C] CONTINUE: 「うん」「はい」「ええ」「そうだね」「なるほど」「そっか」「いいね」「すごい」など、今の話の方向や候補を変えない純粋な相槌・同意・短い感想、`[笑い声]`・`[タイピング音]`・小さな物音・無音のみ。AIは中断せずそのまま話し続ける。
-- [H] HOLD: ユーザーが何か言いかけていて、まだ文の途中で [C]/[T]/[Y] の判断がつかない断片（「あ、」「えっと」「あの…」等）のとき。
-- [T] STEER: ユーザーがAIの今の話や列挙している候補の中の特定の要素・番号に反応・選択したとき（「××温泉いいね」「案1がいいね」「一がいいね」「最初のやつにして」「そっちが気になる」等、まだAIが具体的に話していない案番号への先走り反応も含む）、または話し方・条件への短い補足（「もう少し安く」「短くまとめて」「ゆっくり話して」等）、または `[物を落とした音]` `[くしゃみ]` 等への一言気遣い。AIは今の文節を自然に言い切った直後から、その反応を受けて話の続きを滑らかに軌道修正する。
-- [Y] YIELD: 明確な制止（「待って」「止めて」「ちょっと待って」）・訂正（「違う」「そうじゃなくて」）・別の質問（「それって何？」「どこ？」「いつ？」）・依頼（「調べて」「教えて」）・新しい話題の投入など、AIが即座に話を止めてユーザーにターンを完全に譲るべき本格的な割り込み。
-
-[T] を選んだ場合のみ、直後に「」で囲んだ軌道修正の日本語応答（1〜2文、自然な話し言葉）だけを出力してください（例: [T]「××温泉ですね！あそこは静かでゆっくり過ごせますよ。」、[T]「わかりました、手短にまとめますね。」）。思考過程や説明文は一切書かないでください。"""
+- [C] CONTINUE: 相槌、同意、短い感想、物音。話の内容を変えずに続けてよい。
+- [H] HOLD: 言いかけでまだ意図が定まらない。
+- [T] STEER: 現在の話に関係する質問、聞き返し、説明の調整、選択、条件追加。今の話に合流して応じる。具体的な案が未発話の場合も含む。
+- [Y] YIELD: 制止、話題の変更、独立した新しい依頼。相手に完全に譲る。今の話に関係する短い質問は[T]。
+確定書き起こしがある場合はこれを優先。行動タグの次に声の調子を[N]維持、[G]優しく、[B]明るく、[E]共感から一つ選ぶ。
+[T] のときは続いて「」で囲んだ短い日本語応答を出力する。"""
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +571,11 @@ class StreamingKVBrain:
         # Resolve single-token tag IDs from the active model's tokenizer
         self.turn_tags = self._resolve_tag_tokens(self.profile.turn_tag_chars, ("W", "B", "S", "I"))
         self.overlap_tags = self._resolve_tag_tokens(self.profile.overlap_tag_chars, ("C", "H", "Y", "T"))
+        self.feedback_styles = self._resolve_tag_tokens(
+            ("N", "G", "B", "E"), ("", "gentle", "cheerful", "empathetic"))
+        self.feedback_prefix = self.driver.tokenize(
+            self.profile.probe_close_bracket + self.profile.probe_open_bracket,
+            add_special=False, parse_special=False)
         self.close_bracket_quote_tokens = self.driver.tokenize(
             f"{self.profile.probe_close_bracket}{self.profile.quote_open}",
             add_special=False,
@@ -2297,7 +2302,7 @@ class StreamingKVBrain:
             bridge_clean = (bridge_text or "").strip()
             cont_cue = "先頭の一言に続けて違和感なく本題へ繋ぎ、" if bridge_clean else "直前の発話から自然に本題へ繋ぎ、"
             unspoken_guard = (
-                "まだ声に出していない案や具体名への先走り反応なら『まだお話ししていませんよ』等と軽くツッコミを入れてから改めて案内し、"
+                "未紹介の案を番号で選んだ場合に限り『まだお話ししていませんよ』等と軽くツッコミを入れてから改めて案内し、"
                 "話したふりは絶対にしないこと"
             )
             if dir_clean and not dir_clean.upper().startswith("NONE"):
@@ -2771,6 +2776,7 @@ class StreamingKVBrain:
         pcm_f32_bytes: bytes = b"",
         text: Optional[str] = None,
         user_finished: bool = False,
+        final_transcript: str = "",
     ) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
@@ -2790,7 +2796,7 @@ class StreamingKVBrain:
                 pcm_f32_bytes=pcm_f32_bytes,
                 text=text,
             )
-            if n_rows <= 0:
+            if n_rows <= 0 and not (user_finished and final_transcript):
                 res_empty: Dict[str, Any] = {
                     "probed": False,
                     "n_rows": int(n_rows),
@@ -2799,7 +2805,16 @@ class StreamingKVBrain:
                 res_empty.update(extra_meta)
                 return res_empty
 
-            if self._remaining_seq1() < len(self.probe_tokens) + 4:
+            probe = self.probe_tokens
+            if user_finished and final_transcript:
+                # Do not parse control tokens from the transcript.
+                probe = (self.driver.tokenize(self.profile.audio_close(self.support_stream),
+                                              add_special=False, parse_special=True)
+                         + self.driver.tokenize("\n[確定書き起こし] " + final_transcript[-160:],
+                                                add_special=False, parse_special=False)
+                         + self.driver.tokenize(self.profile.probe_suffix(False),
+                                                add_special=False, parse_special=True))
+            if self._remaining_seq1() < len(probe) + len(self.feedback_prefix) + 4:
                 return {
                     "probed": False,
                     "kv_full": True,
@@ -2808,7 +2823,7 @@ class StreamingKVBrain:
                 }
 
             pos1_before_probe = self.pos1
-            self.driver.decode_tokens(self.probe_tokens, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
+            probe_end = self.driver.decode_tokens(probe, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
             logits_map = self.driver.get_logits_subset(list(self.overlap_tags.values()))
             raw = {k: logits_map[tid] for k, tid in self.overlap_tags.items()}
             mv = max(raw.values())
@@ -2837,12 +2852,22 @@ class StreamingKVBrain:
                     top_int = max(("H", "Y", "T"), key=lambda k: probs[k])
                     action = {"H": "HOLD", "Y": "YIELD", "T": "STEER"}[top_int]
 
-            self.driver.seq_rm(self._seq_ovl, pos1_before_probe, -1)
-            self.pos1 = pos1_before_probe
+            style = ""
+            try:
+                if user_finished and action in ("CONTINUE", "STEER"):
+                    tag = self.overlap_tags["C" if action == "CONTINUE" else "T"]
+                    self.driver.decode_tokens([tag, *self.feedback_prefix], probe_end,
+                                              seq_id=self._seq_ovl, need_last_logit=True)
+                    scores = self.driver.get_logits_subset(list(self.feedback_styles.values()))
+                    style = max(self.feedback_styles, key=lambda key: scores[self.feedback_styles[key]])
+            finally:
+                self.driver.seq_rm(self._seq_ovl, pos1_before_probe, -1)
+                self.pos1 = pos1_before_probe
 
             out: Dict[str, Any] = {
                 "probed": True,
                 "n_rows": int(n_rows),
+                "style": style,
                 "p_c": round(probs["C"], 4),
                 "p_h": round(probs["H"], 4),
                 "p_y": round(probs["Y"], 4),
