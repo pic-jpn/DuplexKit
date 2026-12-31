@@ -213,7 +213,9 @@ AIがすでに話した内容と、これから話す予定の内容、そして
 - [H] HOLD: 言いかけでまだ意図が定まらない。
 - [T] STEER: 現在の話に関係する質問、聞き返し、説明の調整、選択、条件追加。今の話に合流して応じる。具体的な案が未発話の場合も含む。
 - [Y] YIELD: 制止、話題の変更、独立した新しい依頼。相手に完全に譲る。今の話に関係する短い質問は[T]。
-確定書き起こしがある場合はこれを優先。行動タグの次に声の調子を[N]維持、[G]優しく、[B]明るく、[E]共感から一つ選ぶ。
+音声だけでは短い問いと相槌を混同しやすい。書き起こしがあればその意味を優先する。
+例：旅行の説明中に「へえ、そうなんだ」→[C]、「そこは予約が必要？」→[T]、「もっと簡単に話して」→[T]、「ここで話を終えて」→[Y]。
+行動タグの次に声の調子を[N]維持、[G]優しく、[B]明るく、[E]共感から一つ選ぶ。
 [T] のときは続いて「」で囲んだ短い日本語応答を出力する。"""
 
 
@@ -2297,7 +2299,7 @@ class StreamingKVBrain:
                 f"[memo: {spoken_ground}{dir_clean}\n"
                 "未紹介の案を選ばれたら未紹介と伝える。方針や思考は口にせず、本人への自然な返答だけを話す。]\n"
                 f"{u_clean}\n"
-                "（今の話に関連する質問なら、短く答えたあと、続けて元の依頼の残りも全部話してください。）"
+                "（関連質問ならまず一言で答え、続けて元の依頼の残りを話してください。説明の変更なら了承や前置きは省き、指定どおりの答えだけを話してください。）"
             )
 
             pstr = (
@@ -2791,15 +2793,23 @@ class StreamingKVBrain:
 
             probe = self.probe_tokens
             if user_finished and final_transcript:
-                # Do not parse control tokens from the transcript.
-                probe = (self.driver.tokenize(self.profile.audio_close(self.support_stream),
-                                              add_special=False, parse_special=True)
-                         + self.driver.tokenize(
-                             "\n次の確定発話を分類してください。話題に関連した問い・要望は[T]、"
-                             "制止・別の話題なら[Y]、聞いている合図だけなら[C]。\n相手の発話：「"
-                             + final_transcript[-160:] + "」", add_special=False, parse_special=False)
-                         + self.driver.tokenize(self.profile.probe_suffix(False),
-                                                add_special=False, parse_special=True))
+                # Isolate final ASR from the provisional audio turn. This entire
+                # exchange is temporary and rolled back with the probe logits.
+                boundary = (
+                    self.profile.audio_close(self.support_stream) + self.profile.user_suffix
+                    + self.profile.assistant_prefix + self.profile.thought_suppress_prefix
+                    + "[H]" + self.profile.assistant_suffix + self.profile.user_prefix
+                )
+                question = (
+                    "発話終了。確定発話を分類。[Y]完全な停止・別件、[C]相槌や感想のみ、"
+                    "[T]関連質問・選択・話し方の調整。今の説明の長さを変える要望も[T]。\n"
+                    f"確定発話「{final_transcript[-160:]}」"
+                )
+                probe = (
+                    self.driver.tokenize(boundary, add_special=False, parse_special=True)
+                    + self.driver.tokenize(question, add_special=False, parse_special=False)
+                    + self.driver.tokenize(self.profile.probe_suffix(False), add_special=False, parse_special=True)
+                )
             if self._remaining_seq1() < len(probe) + len(self.feedback_prefix) + 4:
                 return {
                     "probed": False,
