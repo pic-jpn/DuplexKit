@@ -426,11 +426,14 @@ class SplitBrainThinker:
         acoustic_hint: str = "",
         max_tokens: int = 80,
         source_voiced_frames: int = 0,
+        idle_only: bool = False,
     ) -> Optional[int]:
         clean_t = (user_transcript or "").strip()
         if len(clean_t) < 3:
             return None
         with self._cond:
+            if idle_only and (self._active_job_id or self._pending_job is not None):
+                return None
             ep, tid, rev = self.board_mgr.next_provisional_ticket()
             job = _ThinkJob(
                 job_id=self._next_job_id,

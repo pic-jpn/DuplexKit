@@ -36,6 +36,7 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment, is_explicit_stop
+from duplex_kit.runtime.conversation import ConversationState, EVENTS
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
     TurnPolicy,
@@ -266,6 +267,7 @@ class InProcessKVBrainClient:
 
 @dataclass
 class _StreamingKVState:
+    conversation: ConversationState = field(default_factory=ConversationState)
     """Per-session streaming KV tracking state (attached onto NativeAudioSessionContext)."""
 
     turn_active: bool = False
@@ -539,7 +541,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st.persona_neutral_bcs = list(neutral_list)
         if not phrases_list:
             phrases_list = ["はい", "ええ", "なるほど", "そうですね", "いいですね"]
-        phrases = tuple(phrases_list)
+        phrases = tuple(dict.fromkeys(phrases_list + [word for _, word in EVENTS]))
 
         def _warm() -> None:
             for ph in phrases:
@@ -609,6 +611,31 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         except Exception as exc:
             print(f"[SplitBrain] board_sync warning: {exc}", flush=True)
 
+    def _observe_speech(self, session, st, epoch, text, *, overlap=False):
+        """Shared input path for KV text and background ASR. Caller holds state_lock."""
+        state = st.conversation
+        start = st.overlap_start_frame if overlap else st.turn_start_frame
+        stable = state.observe((overlap, start), text)
+        if overlap:
+            if (len(stable) >= 5 and st.last_frame_idx - state.last_thought >= 12
+                    and self.split_brain_enabled and self.thinker is not None
+                    and not st.stop_probe.pending):
+                state.last_thought = st.last_frame_idx
+                self.thinker.submit_provisional(
+                    user_transcript=stable, acoustic_hint="AI発話中の反応",
+                    source_voiced_frames=st.overlap_voiced_frames, idle_only=True)
+            return
+        if (not state.cue or not self.enable_listening_backchannel
+                or st.turn_silence_frames or st.speak_in_flight or not st.turn_active):
+            return
+        level = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+        profile = self.turn_policy.profile(level)
+        if (st.turn_voiced_frames >= profile.bc_min_voiced_frames
+                and len(st.turn_bc_texts) < profile.bc_max_per_turn
+                and st.last_frame_idx - st.last_bc_frame >= self.turn_policy.effective_bc_cooldown(level)):
+            self._launch_kv_backchannel(session, st, epoch, reason="semantic",
+                                        pregenerated_text=state.cue)
+
     def _trigger_split_brain_provisional(
         self,
         session: NativeAudioSessionContext,
@@ -635,12 +662,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             or st.provisional_asr is not revisions):
                         return
                     if incremental:
+                        self._observe_speech(session, st, epoch, transcript)
                         transcript = revisions.update(transcript)
                         if not transcript or transcript == st.sb_last_transcript:
                             return
                     if transcript:
                         st.sb_last_transcript = transcript
-                if transcript and self.thinker is not None:
+                if (transcript and self.thinker is not None
+                        and getattr(self.thinker, '_in_process_brain', None) is None):
                     self.thinker.submit_provisional(
                         user_transcript=transcript,
                         acoustic_hint=acoustic_hint,
@@ -739,6 +768,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.last_user_emotion = emo_ja
                     step_ms = float(res.get("step_ms", 0.0))
                     asr_text = str(res.get("asr_text", "") or "").strip()
+                    if asr_text:
+                        self._observe_speech(session, st, epoch, asr_text)
                     if asr_text and asr_text != st.last_asr_text:
                         st.last_asr_text = asr_text
                         session.pending_events.put({"type": "asr_partial", "text": asr_text})
@@ -960,8 +991,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         or session.vocal_buffer.is_speaking
                         or st.turn_start_frame != candidate_turn
                         or st.last_frame_idx - candidate_frame > 4
-                        or st.turn_voiced_frames != voiced
-                        or not st.turn_silence_frames
+                        or (reason == "semantic" and (
+                            st.conversation.cue != bc_text or st.turn_silence_frames
+                            or st.conversation.reacted))
+                        or (reason != "semantic" and (
+                            st.turn_voiced_frames != voiced or not st.turn_silence_frames))
                     ):
                         return
                     if self.vap_detector is not None:
@@ -987,6 +1021,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         pause_after_sec=0.0,
                         is_backchannel=True,
                     )
+                    if reason == 'semantic':
+                        st.conversation.reacted = True
                     st.last_bc_frame = st.last_frame_idx
                     st.last_bc_tier = bc_tier
                     st.turn_bc_texts.append(bc_text)
@@ -2070,6 +2106,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         return
                     was_pending = probe.pending
                     probe.observe(text)
+                    self._observe_speech(session, st, epoch, text, overlap=True)
                     if probe.pending:
                         session.vocal_buffer.set_provisional_duck(True, duck_gain=0.20)
                     elif was_pending:
@@ -2161,6 +2198,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.overlap_final_probed = st.overlap_silence_frames >= 6
                         return
                     if asr_text:
+                        self._observe_speech(session, st, epoch, asr_text, overlap=True)
                         st.overlap_last_asr_text = asr_text
                     cur_asr = st.overlap_last_asr_text
 
@@ -3088,8 +3126,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         # Only run mid-utterance provisional Thinker during active listening when Thinker
                         # is hosted on a separate GPU/server (`_in_process_brain is None`); on single-GPU
                         # multi-seq, keep 100% GPU bandwidth on seq_id=0 probes & prefetch for low TTFA!
-                        if getattr(self.thinker, "_in_process_brain", None) is None and st.turn_voiced_frames >= 12:
-                            prov_stride = 18 if st.sb_last_prov_voiced == 0 else 24
+                        if (self.active_input_mode == "audio_stream" or
+                                getattr(self.thinker, "_in_process_brain", None) is None) and st.turn_voiced_frames >= 8:
+                            prov_stride = 8 if self.active_input_mode == "audio_stream" else 18
                             if (st.turn_voiced_frames - st.sb_last_prov_voiced) >= prov_stride:
                                 st.sb_last_prov_voiced = st.turn_voiced_frames
                                 self._trigger_split_brain_provisional(session, st, epoch)
