@@ -14,7 +14,6 @@ from benchmarks.suite.cases import ALL_CASES, build_step_audio
 from benchmarks.suite.runner import reaction_variants
 from duplex_kit.audio.audio_utils import resample_24k_to_16k_antialias
 from duplex_kit.audio.speech_cpp_asr import SpeechCppASR
-from duplex_kit.runtime.text_cues import is_explicit_stop
 
 
 def normalize(text):
@@ -107,7 +106,7 @@ def main():
                         text = clients[model]._post_wav(wav)
                     ms = (time.perf_counter() - start) * 1000
                     row = dict(model=model, case=key, kind=kind, iteration=iteration, sec=len(pcm)/16000,
-                               ms=round(ms, 3), ref=ref, text=text, stop=is_explicit_stop(text))
+                               ms=round(ms, 3), ref=ref, text=text)
                     if ref:
                         row.update(chars=len(normalize(ref)), errors=distance(normalize(ref), normalize(text)))
                     rows.append(row)

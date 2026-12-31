@@ -13,7 +13,6 @@ from benchmarks.asr_compare import distance, normalize
 from benchmarks.suite.cases import TurnStep, UtteranceSegment, build_step_audio
 from duplex_kit.audio.audio_utils import resample_24k_to_16k_antialias
 from duplex_kit.audio.speech_cpp_asr import SpeechCppASR
-from duplex_kit.runtime.text_cues import is_explicit_stop
 
 
 PHRASES = {
@@ -29,7 +28,7 @@ PHRASES = {
              "今度友達と渋谷で夕食を食べようと思ってて、予算は1人5000円くらいなんだ。",
              "あ、日光がいいね！そこを詳しく教えて。", "ストップという言葉が出てきても、説明は最後まで続けてください。"],
 }
-
+STOP_REFERENCES = frozenset(normalize(text) for text in PHRASES["stop"])
 
 def revision(prev, cur):
     for i, (a, b) in enumerate(zip(prev, cur)):
@@ -112,8 +111,8 @@ def run(root, port):
                     hyp, ref = normalize(text), normalize(meta["ref"])
                     final = end == len(pcm)
                     row = dict(meta, model=model, text=text, final=final, ms=round(ms, 3),
-                               sec=round(end / 16000, 3), stop=is_explicit_stop(text),
-                               ref_stop=is_explicit_stop(meta["ref"]), changed=revision(prev[model], hyp),
+                               sec=round(end / 16000, 3), stop=hyp in STOP_REFERENCES,
+                               ref_stop=meta["kind"] == "stop", changed=revision(prev[model], hyp),
                                had_previous=bool(prev[model]), chars=len(ref), empty=not hyp,
                                errors=distance(ref, hyp) if final else None,
                                prefix_match=bool(hyp) and ref.startswith(hyp))

@@ -446,14 +446,15 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
             session = engine.start_session(persona_prompt="テストAI")
             brain.turn_push_probe(text="そこまでで大丈夫だよ。")
             state = engine._get_kv_state(session)
+            driver.set_scripted_replies(["ここで止めますね。」"])
             state.stop_requested = True
             state.speak_in_flight = True
             engine._launch_kv_speak_stream(session, session.generation_epoch)
             session.active_gen_thread.join(timeout=5)
             self.assertFalse(session.active_gen_thread.is_alive())
             self.assertFalse(state.stop_requested)
-            self.assertEqual(brain.turn_history[-1][1], "わかりました。")
-            self.assertEqual(session.current_planned_assistant_text, "わかりました。")
+            self.assertEqual(brain.turn_history[-1][1], "ここで止めますね。")
+            self.assertEqual(session.current_planned_assistant_text, "ここで止めますね。")
             self.assertTrue(session.vocal_buffer.is_speaking_turn)
             # Playback can still pause background thinking. Verify that the next
             # foreground probe can acquire the KV lock on a different thread.
@@ -506,21 +507,15 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         self.assertNotIn("「…」", decoded_joined)
         self.assertIn("[I]", decoded_joined)
 
-    def test_two_tier_bc_rotation_and_opener_dedup(self) -> None:
-        st = _StreamingKVState(persona_neutral_bcs=["はい", "ええ", "なるほど"])
-        b1 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
-        st.session_recent_bcs.append(b1)
-        b2 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
-        self.assertNotEqual(b1, b2)
+    def test_model_backchannel_can_be_a_question(self):
+        text, style = StreamingKVBrain._clean_and_parse_bc_output(
+            "[G]文字起こし？」", quote_open="「", quote_close="」")
+        self.assertEqual((text, style), ("文字起こし？", "gentle"))
 
-        # Opener deduplication when listening backchannel was "いいですね" or "わあ、いいですね"
-        stripped = StreamingKVDuplexEngine._strip_duplicate_bc_opener(
-            "わあ、いいですね！星空の感動が目に浮かびます。",
-            ["いいですね"],
-        )
-        self.assertEqual(stripped, "星空の感動が目に浮かびます。")
-        self.assertTrue(StreamingKVDuplexEngine._is_duplicate_bc_phrase("わあ、いいですね！", ["いいですね"]))
-        self.assertFalse(StreamingKVDuplexEngine._is_duplicate_bc_phrase("東京が日本の首都です。", ["いいですね"]))
+    def test_prefetch_preserves_model_wording(self):
+        engine = object.__new__(StreamingKVDuplexEngine)
+        text = "いいですね！星空の感動が目に浮かびます。"
+        self.assertEqual(engine._parse_prefetched_clause(text, ["いいですね"])[0], text)
 
     def test_prosody_contour_note_and_long_monologue_floor_holding(self) -> None:
         snap_stretch = ProsodySnapshot(vowel_stretch=True, tail_silence_ms=40.0)

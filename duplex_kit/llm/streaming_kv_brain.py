@@ -1183,7 +1183,6 @@ class StreamingKVBrain:
         raw_bc: str,
         quote_open: str,
         quote_close: str,
-        allow_empathy: bool,
     ) -> Tuple[str, str]:
         """Parse optional leading tone tag and extract natural backchannel text."""
         s = (raw_bc or "").strip()
@@ -1199,11 +1198,7 @@ class StreamingKVBrain:
         if "[" in s:
             s = s.split("[", 1)[0].strip()
         s = s.strip(f" {quote_open}{quote_close}、,")
-        if not s or "?" in s or "？" in s or "<tool_call" in s:
-            return "", "natural"
-        core = re.sub(r"[\s、，・！!…ー〜.,]+", "", s)
-        max_core = 14 if allow_empathy else 8
-        if not (2 <= len(core) <= max_core):
+        if not s or len(s) > 16 or "<tool_call" in s:
             return "", "natural"
         return s, style_name
 
@@ -1218,8 +1213,7 @@ class StreamingKVBrain:
         Sample a natural backchannel starting right after `probe_tokens` (`[`).
         Caller is responsible for `seq_rm` rollback to `pos_before_probe`.
         """
-        allow_empathy = (bc_tier == "empathy") or (bc_tier == "auto" and int(silence_ms) >= 160)
-        max_steps = 10 if allow_empathy else 6
+        max_steps = 16
         if (start_after_probe_pos + 1 + len(self.close_bracket_quote_tokens) + max_steps + 2) >= self.n_ctx_seq:
             return "", "natural"
 
@@ -1282,7 +1276,6 @@ class StreamingKVBrain:
             "".join(pieces),
             quote_open=self.profile.quote_open,
             quote_close=self.profile.quote_close,
-            allow_empathy=allow_empathy,
         )
 
     def turn_push_probe(
@@ -1545,7 +1538,7 @@ class StreamingKVBrain:
         # because Gemma 4 occasionally verbalizes it ("落ち着いたトーンで、"). Vocal tone is
         # already controlled via [G]/[C]/[E] style tags and TTS SpeechStyleDirective.
         if clean_bc:
-            parts.append(f"聴取中の自分の相槌:{'→'.join(clean_bc[-3:])}")
+            parts.append(f"返答の冒頭で繰り返さないこと。聴取中の自分の相槌:{'→'.join(clean_bc[-3:])}")
         memo_clean = (steer_memo or "").strip()
         if memo_clean and not memo_clean.upper().startswith("NONE"):
             if not memo_clean.startswith("[memo:"):

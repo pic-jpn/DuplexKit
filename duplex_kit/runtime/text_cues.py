@@ -2,25 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import unicodedata
 from dataclasses import dataclass, field
 from os.path import commonprefix
-
-
-def _compact(text: str) -> str:
-    return re.sub(r"[\s、。,.！!？?]", "", unicodedata.normalize("NFKC", text))
-
-
-def is_explicit_stop(text: str) -> bool:
-    """Only standalone stop requests in a completed overlap, never quoted fragments."""
-    compact = _compact(text)
-    return bool(re.fullmatch(
-        r"(?:あっ?|えっと|ごめん)?(?:ちょっと)?(?:ストップ)?"
-        r"(?:そこまで(?:で(?:大丈夫|いい|結構)(?:です|だよ|よ)?)?|"
-        r"もう(?:大丈夫です|いいです)|(?:一旦|いったん)?(?:待って|止めて|とめて|やめて)(?:ください|ね)?|ストップ)",
-        compact,
-    ))
 
 
 @dataclass
@@ -46,10 +30,10 @@ class StopProbe:
     pending: bool = False
     repeated: bool = False
 
-    def observe(self, text: str) -> None:
+    def observe(self, text: str, *, yielding: bool) -> None:
         last = self.transcript.previous
         self.transcript.update(text)
-        self.pending = is_explicit_stop(text)
+        self.pending = yielding
         self.repeated = self.pending and self.transcript.previous == last
 
     def early_boundary(self, voiced: int, silence: int) -> bool:

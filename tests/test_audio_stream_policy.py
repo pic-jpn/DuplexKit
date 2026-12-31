@@ -6,7 +6,6 @@ import unittest
 import torch
 
 from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine, _StreamingKVState
-from duplex_kit.runtime.text_cues import is_explicit_stop
 from duplex_kit.runtime.turn_policy import TurnPolicy, TurnProbeInput
 
 
@@ -102,19 +101,13 @@ class StreamingAudioTests(unittest.TestCase):
         for override in (dict(silence_frames=0), dict(voiced_frames=100), dict(vap_p_fut=.25)):
             self.assertFalse(self.policy.should_prefetch_first_clause(**(args | override)))
 
-    def test_stop_and_steer(self):
-        for text in ("ストップ！そこまでで大丈夫だよ。", "そこまでで大丈夫だよ。", "ちょっと待って"):
-            self.assertTrue(is_explicit_stop(text))
-        for text in ("箱根がいいね", "止めてと言われた", "もっと短くまとめて", "そこまでの道を教えて"):
-            self.assertFalse(is_explicit_stop(text))
-
-    def test_final_continue_probe_distinguishes_stop_from_agreement(self):
-        for text, action, probed in (
-            ("ストップ。", "YIELD", True), ("ストップ。", "YIELD", False),
-            ("うん、なるほど。", "CONTINUE", True),
+    def test_overlap_honors_model_even_for_stop_words(self):
+        for text, action in (
+            ("ストップ。", "YIELD"), ("ストップ。", "CONTINUE"),
+            ("うん、なるほど。", "CONTINUE"),
         ):
             engine = Mock(active_input_mode="audio_stream", vap_detector=None, turn_policy=self.policy)
-            engine.kv_client.overlap_push_probe.return_value = dict(probed=probed, n_rows=int(probed), action="CONTINUE")
+            engine.kv_client.overlap_push_probe.return_value = dict(probed=True, n_rows=1, action=action, p_y=float(action == "YIELD"))
             engine._sb_asr.transcribe_pcm_f32.return_value = text
             session = Mock(state_lock=Lock(), closed=False, generation_epoch=1, overlap_events=[])
             session.vocal_buffer.get_current_and_remaining_text.return_value = ("まずは", "京都です")
@@ -126,7 +119,7 @@ class StreamingAudioTests(unittest.TestCase):
             session.overlap_thread.join(timeout=5)
             self.assertEqual(session.overlap_events[-1]["action"], action)
             if action == "YIELD":
-                engine._trigger_yield_and_handoff.assert_called_once_with(session, state, reason="explicit_stop")
+                engine._trigger_yield_and_handoff.assert_called_once_with(session, state, reason="YIELD")
             else:
                 engine._trigger_yield_and_handoff.assert_not_called()
 
