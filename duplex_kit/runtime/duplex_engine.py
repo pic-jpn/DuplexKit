@@ -299,8 +299,9 @@ class _StreamingKVState:
     last_frame_idx: int = 0
     trace: TurnTiming = field(default_factory=TurnTiming)
     voiced_ns: int = 0
-    prefetch_wait_frame: int = -1
-    prefetch_wait_voiced: int = -1
+    turn_wait_probe_frame: int = -1
+    turn_wait_probe_voiced: int = -1
+    turn_wait_probe_vowel_stretch: bool = False
     prefetch_attempt_frame: int = -1
     spec_prefetch_epoch: int = 0
     spec_tts_epoch: int = -1
@@ -762,9 +763,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 inline_bc_style = str(res.get("bc_style", "natural") or "natural")
                 prosody_meta = res.get("prosody") if isinstance(res.get("prosody"), dict) else {}
                 with session.state_lock:
-                    if session.closed or session.generation_epoch != epoch or not st.turn_active:
+                    if (session.closed or session.generation_epoch != epoch
+                            or not st.turn_active or st.trace is not trace):
                         return
-                    st.prefetch_wait_frame = -1
+                    st.turn_wait_probe_frame = -1
                     p_w = float(res.get("p_w", 0.0))
                     p_b = float(res.get("p_b", 0.0))
                     p_s = float(res.get("p_s", 0.0))
@@ -802,6 +804,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     vap_p_now, vap_p_fut, vap_ready = (
                         self.vap_detector.snapshot() if self.vap_detector is not None else (0.5, 0.5, False)
                     )
+                    vowel_stretch = bool(prosody_meta.get("vowel_stretch", False))
                     decision = self.turn_policy.decide_listening_turn(
                         TurnProbeInput(
                             p_w=p_w,
@@ -820,7 +823,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             frames_since_last_bc=frame_idx - st.last_bc_frame,
                             kv_near_full=bool(res.get("kv_near_full", False)),
                             enable_backchannel=self.enable_listening_backchannel,
-                            vowel_stretch=bool(prosody_meta.get("vowel_stretch", False)),
+                            vowel_stretch=vowel_stretch,
                             vap_p_fut=vap_p_fut,
                             first_clause_ready=st.spec_first_clause is not None,
                         ),
@@ -844,29 +847,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             return
                         if st.conversation.defer_reply(st.turn_start_frame, st.last_frame_idx, st.turn_silence_frames):
                             return
-                        final_asr = st.last_asr_text
-                        st.last_asr_text = ""
-                        if final_asr:
-                            session.pending_events.put({"type": "asr_final", "text": final_asr})
-                        recent_bc_copy = list(st.turn_bc_texts)
-                        spec_ready = st.spec_first_clause
-                        st.spec_first_clause = None
-                        st.spec_prefetch_epoch += 1
-                        st.turn_active = False
-                        st.speak_in_flight = True
-                        st.last_user_activity_ts = time.monotonic()
-                        st.turn_chunk_frames.clear()
-                        st.turn_bc_texts.clear()
-                        sil_frames_at_commit = int(st.turn_silence_frames)
-                        self._launch_kv_speak_stream(
-                            session,
-                            epoch,
-                            probe_ms=step_ms,
-                            recent_bc=recent_bc_copy,
-                            prefetched=spec_ready,
-                            silence_frames=sil_frames_at_commit,
-                            user_transcript=final_asr,
-                        )
+                        self._commit_listening_turn_locked(session, st, epoch, probe_ms=step_ms)
                         return
 
                     if decision.action == "CANCEL":
@@ -889,8 +870,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         return
 
                     if decision.action == "WAIT" and self.active_input_mode == "audio_stream":
-                        st.prefetch_wait_frame = frame_idx
-                        st.prefetch_wait_voiced = probe_voiced
+                        st.turn_wait_probe_frame = frame_idx
+                        st.turn_wait_probe_voiced = probe_voiced
+                        st.turn_wait_probe_vowel_stretch = vowel_stretch
                     self._maybe_prefetch_locked(session, st, epoch, vap_p_fut, vap_ready,
                                                 is_text_only, eff_asr, source="probe")
             except Exception as exc:
@@ -1086,6 +1068,16 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         return spoken, style_dir
 
     @staticmethod
+    def _has_fresh_wait_probe(st: _StreamingKVState) -> bool:
+        # Reuse a probe only if its input included the last voiced frame, and for
+        # at most one encoder interval plus two frames of processing time.
+        return (
+            st.turn_wait_probe_frame >= st.turn_start_frame
+            and 0 <= st.last_frame_idx - st.turn_wait_probe_frame <= 8
+            and st.turn_wait_probe_voiced == st.turn_voiced_frames
+        )
+
+    @staticmethod
     def _awaiting_first_audio(st: _StreamingKVState) -> bool:
         """Allow up to three more frames for an already synthesizing first clause."""
         if (not st.spec_prefetch_in_flight or st.spec_tts_epoch != st.spec_prefetch_epoch
@@ -1100,9 +1092,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         # At most one encoder interval plus two frames for probe processing.
         if (not st.turn_active or st.speak_in_flight or st.overlap_sync_in_flight
                 or st.turn_probe_in_flight or st.stop_requested or not st.turn_silence_frames
-                or st.prefetch_wait_frame < st.turn_start_frame
-                or not 0 < st.last_frame_idx - st.prefetch_wait_frame <= 8
-                or st.prefetch_wait_voiced != st.turn_voiced_frames
+                or not self._has_fresh_wait_probe(st) or st.last_frame_idx == st.turn_wait_probe_frame
                 or st.spec_first_clause is not None or st.spec_prefetch_in_flight):
             return
         _, future, ready = (
@@ -1115,7 +1105,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                future: float, ready: bool, text_only: bool, asr: str, *, source: str) -> None:
         """Both callers hold session.state_lock. Only a new probe can retry a failed attempt."""
         if (st.spec_first_clause is not None or st.spec_prefetch_in_flight or st.stop_requested
-                or (source == "frame" and st.prefetch_attempt_frame == st.prefetch_wait_frame)):
+                or (source == "frame" and st.prefetch_attempt_frame == st.turn_wait_probe_frame)):
             return
         if st.conversation.defer_reply(st.turn_start_frame, st.last_frame_idx, st.turn_silence_frames):
             return
@@ -1127,30 +1117,41 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                               and st.conversation.reacted),
         ):
             return
-        st.prefetch_attempt_frame = st.prefetch_wait_frame
+        st.prefetch_attempt_frame = st.turn_wait_probe_frame
         st.spec_prefetch_in_flight = True
         st.spec_prefetch_epoch += 1
         st.spec_prefetch_voiced_frames = st.turn_voiced_frames
         st.spec_prefetch_asr_text = asr
         st.trace.emit("attempt", spec=st.spec_prefetch_epoch, silence=st.turn_silence_frames,
-                      source=source, probe_age_frames=st.last_frame_idx - st.prefetch_wait_frame)
+                      source=source, probe_age_frames=st.last_frame_idx - st.turn_wait_probe_frame)
         self._launch_kv_prefetch_first_clause(
             session, st, epoch=epoch, spec_epoch=st.spec_prefetch_epoch, recent_bc=list(st.turn_bc_texts),
         )
 
-    def _try_commit_after_prefetch_locked(
+    def _recheck_listening_turn_locked(
         self,
         session: NativeAudioSessionContext,
         st: _StreamingKVState,
         epoch: int,
+        *,
+        source: str,
     ) -> None:
-        """Called with session.state_lock held right after a speculative 1st clause becomes ready."""
-        if not st.turn_active or st.speak_in_flight or st.spec_first_clause is None:
+        """Re-evaluate the latest WAIT as silence and acoustic evidence change."""
+        if not st.turn_active or st.speak_in_flight:
+            return
+        streaming = self.active_input_mode == "audio_stream"
+        if streaming and (st.overlap_sync_in_flight or st.stop_requested or st.turn_silence_frames < 2
+                          or not self._has_fresh_wait_probe(st)):
+            return
+        if source == "frame" and (st.turn_probe_in_flight or
+                                  (st.spec_prefetch_in_flight and st.spec_first_clause is None)):
             return
         eff_eagerness = self._session_eagerness(session, st)
         vap_p_now, vap_p_fut, vap_ready = (
             self.vap_detector.snapshot() if self.vap_detector is not None else (0.5, 0.5, False)
         )
+        if source == "frame" and not vap_ready:
+            return
         decision = self.turn_policy.decide_listening_turn(
             TurnProbeInput(
                 p_w=st.turn_last_p_w,
@@ -1162,27 +1163,27 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 voiced_frames=st.turn_voiced_frames,
                 silence_frames=st.turn_silence_frames,
                 turn_age_frames=0,
-                audio_stream=self.active_input_mode == "audio_stream",
+                audio_stream=streaming,
                 has_asr_text=bool(st.last_asr_text.strip()),
                 has_fresh_bc_segment=False,
                 bc_count=len(st.turn_bc_texts),
                 frames_since_last_bc=0,
                 enable_backchannel=False,
+                vowel_stretch=streaming and st.turn_wait_probe_vowel_stretch,
                 vap_p_fut=vap_p_fut,
                 first_clause_ready=st.spec_first_clause is not None,
             ),
             eagerness=eff_eagerness,
         )
         st.trace.emit("recheck", action=decision.action, reason=decision.reason,
-                      silence=st.turn_silence_frames, spec=st.spec_prefetch_epoch)
+                      silence=st.turn_silence_frames, source=source, frame=st.last_frame_idx,
+                      probe_frame=st.turn_wait_probe_frame)
         if decision.action != "SPEAK" or st.conversation.defer_reply(
                 st.turn_start_frame, st.last_frame_idx, st.turn_silence_frames):
             return
-        print(
-            f"[StreamingKV] ⚡ COMMIT-ON-PREFETCH P(S)={st.turn_last_p_s:.2f} sil={st.turn_silence_frames} "
-            f"vap={vap_p_now:.2f}/{vap_p_fut:.2f} -> SPEAK({decision.reason})",
-            flush=True,
-        )
+        self._commit_listening_turn_locked(session, st, epoch, probe_ms=0.0)
+
+    def _commit_listening_turn_locked(self, session, st: _StreamingKVState, epoch: int, *, probe_ms: float) -> None:
         final_asr = st.last_asr_text
         st.last_asr_text = ""
         if final_asr:
@@ -1199,7 +1200,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self._launch_kv_speak_stream(
             session,
             epoch,
-            probe_ms=0.0,
+            probe_ms=probe_ms,
             recent_bc=recent_bc_copy,
             prefetched=spec_ready,
             silence_frames=int(st.turn_silence_frames),
@@ -1277,14 +1278,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         "wav": wav,
                         "is_complete": bool(res.get("is_complete", False)),
                     }
+                    # The prefetch occupied the GPU, so turn probes were stalled behind it. Re-evaluate the
+                    # turn decision right now with the latest LLM probs + fresh MaAI snapshot (CPU) and the
+                    # current silence count, and commit immediately with the ready clause if decisive.
+                    self._recheck_listening_turn_locked(session, st, epoch, source="prefetch")
                     print(
                         f"[StreamingKV] ⚡ PREFETCH READY ({(time.perf_counter()-t0)*1000:.0f}ms, {clause_style.style}) -> 「{spoken_clause}」",
                         flush=True,
                     )
-                    # The prefetch occupied the GPU, so turn probes were stalled behind it. Re-evaluate the
-                    # turn decision right now with the latest LLM probs + fresh MaAI snapshot (CPU) and the
-                    # current silence count, and commit immediately with the ready clause if decisive.
-                    self._try_commit_after_prefetch_locked(session, st, epoch)
             except Exception as exc:
                 print(f"[StreamingKV] prefetch error: {exc}")
             finally:
@@ -2890,11 +2891,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
                 streaming = self.active_input_mode == "audio_stream"
                 if streaming and st.turn_active and not st.overlap_sync_in_flight:
-                    # An audio encoder push need not emit any rows. Check a prepared
-                    # reply against the current pause without waiting for more tokens.
-                    if (st.spec_first_clause is not None and not st.turn_probe_in_flight
-                            and st.turn_silence_frames >= 2):
-                        self._try_commit_after_prefetch_locked(session, st, epoch)
+                    # An audio encoder push need not emit any rows. Recheck on the
+                    # 80 ms frame clock even when there is no prepared reply.
+                    self._recheck_listening_turn_locked(session, st, epoch, source="frame")
                     if (st.turn_active and self.enable_listening_backchannel
                             and self.vap_detector is not None and st.turn_silence_frames == 3):
                         now, future, ready = self.vap_detector.snapshot()

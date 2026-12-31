@@ -9,15 +9,17 @@ from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine, _Streaming
 from duplex_kit.runtime.turn_policy import TurnPolicy, TurnProbeInput
 
 
-class FramePrefetchTests(unittest.TestCase):
+class FrameTurnTests(unittest.TestCase):
     def setUp(self):
         self.engine = object.__new__(StreamingKVDuplexEngine)
+        self.engine.active_input_mode = "audio_stream"
+        self.engine.turn_eagerness = "medium"
         self.engine.turn_policy = TurnPolicy()
         self.engine.vap_detector = Mock()
         self.engine.vap_detector.snapshot.return_value = (0.6, 0.7, True)
         self.engine._launch_kv_prefetch_first_clause = Mock()
         self.state = _StreamingKVState(turn_active=True, turn_start_frame=1, turn_voiced_frames=20,
-                                       last_frame_idx=23, prefetch_wait_frame=21, prefetch_wait_voiced=20,
+                                       last_frame_idx=23, turn_wait_probe_frame=21, turn_wait_probe_voiced=20,
                                        turn_silence_frames=2, turn_last_p_s=0.1)
 
     def tick(self):
@@ -43,7 +45,7 @@ class FramePrefetchTests(unittest.TestCase):
         for key, value in dict(turn_active=False, turn_silence_frames=0, stop_requested=True,
                                turn_probe_in_flight=True, overlap_sync_in_flight=True,
                                spec_prefetch_in_flight=True, spec_first_clause={}, speak_in_flight=True,
-                               last_frame_idx=30, turn_voiced_frames=21, prefetch_wait_frame=0).items():
+                               last_frame_idx=30, turn_voiced_frames=21, turn_wait_probe_frame=0).items():
             with self.subTest(key=key):
                 self.state = replace(original, **{key: value})
                 self.tick()
@@ -62,7 +64,7 @@ class FramePrefetchTests(unittest.TestCase):
         self.assertFalse(waiting(state))
 
     def test_long_pause_threshold_uses_current_frame(self):
-        self.state.turn_voiced_frames = self.state.prefetch_wait_voiced = 95
+        self.state.turn_voiced_frames = self.state.turn_wait_probe_voiced = 95
         self.state.turn_silence_frames = 11
         self.tick()
         self.engine._launch_kv_prefetch_first_clause.assert_not_called()
@@ -70,6 +72,60 @@ class FramePrefetchTests(unittest.TestCase):
         self.state.last_frame_idx += 1
         self.tick()
         self.engine._launch_kv_prefetch_first_clause.assert_called_once()
+
+    def recheck(self):
+        self.engine._recheck_listening_turn_locked(self.session, self.state, 1, source="frame")
+
+    def test_frame_recheck_commits_without_prefetched_audio(self):
+        self.session = Mock(turn_eagerness="medium")
+        self.engine._launch_kv_speak_stream = Mock()
+        self.state.last_asr_text = "今日は晴れです"
+        self.state.turn_last_p_s = .96
+        self.engine.vap_detector.snapshot.return_value = (.35, .55, True)
+        self.recheck()
+        self.engine._launch_kv_speak_stream.assert_not_called()
+
+        self.state.last_frame_idx += 1
+        self.state.turn_silence_frames += 1
+        self.engine.vap_detector.snapshot.return_value = (.6, .8, True)
+        self.recheck()
+        self.recheck()
+        self.assertFalse(self.state.turn_active)
+        self.assertTrue(self.state.speak_in_flight)
+        self.session.pending_events.put.assert_called_once_with({"type": "asr_final", "text": "今日は晴れです"})
+        self.engine._launch_kv_speak_stream.assert_called_once_with(
+            self.session, 1, probe_ms=0.0, recent_bc=[], prefetched=None,
+            silence_frames=3, user_transcript="今日は晴れです",
+        )
+
+    def test_frame_recheck_protects_current_utterance(self):
+        self.session = Mock(turn_eagerness="medium")
+        self.engine._launch_kv_speak_stream = Mock()
+        self.engine.vap_detector.snapshot.return_value = (.6, .8, True)
+        original = replace(self.state, turn_last_p_s=.96)
+        for override in (
+            dict(turn_voiced_frames=21), dict(last_frame_idx=30), dict(turn_start_frame=22),
+            dict(turn_silence_frames=1), dict(turn_wait_probe_vowel_stretch=True),
+            dict(turn_probe_in_flight=True), dict(spec_prefetch_in_flight=True),
+            dict(overlap_sync_in_flight=True), dict(stop_requested=True),
+        ):
+            with self.subTest(override=override):
+                self.state = replace(original, **override)
+                self.recheck()
+                self.assertTrue(self.state.turn_active)
+                self.engine._launch_kv_speak_stream.assert_not_called()
+
+    def test_frame_recheck_preserves_narrative_pause(self):
+        self.session = Mock(turn_eagerness="medium")
+        self.engine._launch_kv_speak_stream = Mock()
+        self.state.turn_voiced_frames = self.state.turn_wait_probe_voiced = 100
+        self.state.turn_silence_frames = 18
+        self.recheck()
+        self.engine._launch_kv_speak_stream.assert_not_called()
+        self.state.last_frame_idx += 1
+        self.state.turn_silence_frames += 1
+        self.recheck()
+        self.engine._launch_kv_speak_stream.assert_called_once()
 
 
 class StreamingAudioTests(unittest.TestCase):
