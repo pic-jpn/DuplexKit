@@ -519,8 +519,8 @@ RUNTIME_CONFIG_SCHEMA: List[Dict[str, Any]] = [
         "section": "Duplex & Turn-Taking",
         "label": "Turn-Taking Eagerness",
         "type": "select",
-        "options": ["low", "medium", "high"],
-        "description": "OpenAI Realtime compatible turn-taking eagerness: 'low' waits patiently for long monologues, 'medium' is balanced, 'high' responds snappier.",
+        "options": ["low", "medium", "high", "auto"],
+        "description": "Low waits longer, medium is balanced, high responds sooner. Auto learns from pauses followed by more speech in the same session.",
     },
     {
         "key": "duplex.speak_prob_paused_threshold",

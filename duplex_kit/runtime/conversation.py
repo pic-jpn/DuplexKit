@@ -36,6 +36,7 @@ class ConversationState:
     reacted: bool = False
     last_thought: int = -100
     pause_average: float = 3.0
+    pause_samples: int = 0
     feedback_frame: int = -100
     style: str = ""
     style_clauses: int = 0
@@ -51,10 +52,22 @@ class ConversationState:
 
     def resumed(self, silence):
         if 2 <= silence <= 12:
+            self.pause_samples += 1
             self.pause_average = 0.75 * self.pause_average + 0.25 * silence
 
+    def eagerness(self, configured):
+        if configured != "auto":
+            return configured
+        if self.pause_samples >= 4:
+            if self.pause_average >= 5:
+                return "low"
+            if self.pause_average <= 2.4:
+                return "high"
+        return "medium"
+
     def completion(self, silence, level):
-        if self.reacted or level == "low" or silence < max(2, round(self.pause_average) - (level == "high")):
+        wait = min(7, max(2, round(self.pause_average) - int(level == "high")))
+        if self.reacted or level == "low" or silence < wait:
             return ""
         text = self.transcript.previous[-48:]
         if not re.search(r"(?:なんだっけ|何だっけ|名前が出てこない|何て言うんだっけ)[…ーなぁ]*$", text):
@@ -77,8 +90,11 @@ class ConversationState:
         self.cue = ""
         if not self.reacted:
             for pattern, phrase in EVENTS:
-                match = re.search(pattern, stable[-20:])
-                if match and not re.match(r"(?:ら|い|わけ|か|と仮定|つもり)", stable[-20:][match.end():]):
+                match = re.compile(pattern).search(stable, max(0, len(stable) - 20))
+                if not match:
+                    continue
+                suffix = self.transcript.previous[match.end():]
+                if not re.match(r"(?:ら|い|わけ|か|と仮定|つもり|んじゃな)", suffix):
                     self.cue = phrase
                     break
         return stable

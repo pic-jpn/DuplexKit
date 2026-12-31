@@ -647,7 +647,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         if (not state.cue or not self.enable_listening_backchannel
                 or st.turn_silence_frames or st.speak_in_flight or not st.turn_active):
             return
-        level = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+        level = self._session_eagerness(session, st)
         if question and level == "low":
             return
         self._offer_interjection(session, st, epoch, level, "clarify" if question else "semantic", state.cue)
@@ -729,7 +729,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         last_bc_word = recent_avoid[-1] if recent_avoid else ""
         emitted_turn_bcs = list(st.turn_bc_texts)
         is_text_only = self.active_input_mode == "text_only"
-        eff_eagerness = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+        eff_eagerness = self._session_eagerness(session, st)
         eag_prof: EagernessProfile = self.turn_policy.profile(eff_eagerness)
         eff_bc_cooldown = self.turn_policy.effective_bc_cooldown(eff_eagerness)
         can_bc_window = (
@@ -1231,7 +1231,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         """Called with session.state_lock held right after a speculative 1st clause becomes ready."""
         if not st.turn_active or st.speak_in_flight or st.spec_first_clause is None:
             return
-        eff_eagerness = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+        eff_eagerness = self._session_eagerness(session, st)
         vap_p_now, vap_p_fut, vap_ready = (
             self.vap_detector.snapshot() if self.vap_detector is not None else (0.5, 0.5, False)
         )
@@ -2227,7 +2227,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     if user_finished and (st.overlap_silence_frames == 0 or st.overlap_voiced_frames != voiced_at_probe):
                         st.overlap_final_probed = False
                         return
-                    if not has_decision and not is_explicit_stop(asr_text):
+                    if not has_decision and not is_explicit_stop(asr_text) and not reaction_kind(asr_text):
                         if st.stop_probe.pending:
                             st.stop_probe.pending = False
                             session.vocal_buffer.set_provisional_duck(False)
@@ -2239,7 +2239,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     cur_asr = st.overlap_last_asr_text
 
                     yield_reason = "YIELD"
-                    if user_finished and self.active_input_mode == "audio_stream":
+                    if user_finished and (self.active_input_mode == "audio_stream" or is_explicit_stop(asr_text)):
                         st.stop_probe.pending = False
                         if is_explicit_stop(asr_text):
                             action = "YIELD"
@@ -2937,9 +2937,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.overlap_pcm_history = st.overlap_pcm_history[-50:]
                         # MaAI (音響 VAP) による発話終了判定で、ユーザーが話し終えたタイミングで
                         # 聞き終えた全文を LLM に渡し CONTINUE / YIELD / STEER を最終判定させる
-                        eff_ov_eagerness = normalize_eagerness(
-                            getattr(session, "turn_eagerness", None) or self.turn_eagerness
-                        )
+                        eff_ov_eagerness = self._session_eagerness(session, st)
                         ov_vap_p_now, _, ov_vap_ready = (
                             self.vap_detector.snapshot() if self.vap_detector is not None else (0.5, 0.5, False)
                         )
@@ -3074,7 +3072,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     if (self.enable_listening_backchannel and 2 <= st.turn_silence_frames <= 7
                             and st.conversation.source == (False, st.turn_start_frame)
                             and not st.bc_in_flight and not st.speak_in_flight):
-                        level = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+                        level = self._session_eagerness(session, st)
                         phrase = st.conversation.completion(st.turn_silence_frames, level)
                         if phrase:
                             self._offer_interjection(session, st, epoch, level, "completion", phrase)
@@ -3116,7 +3114,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             since_bc=frame_idx - st.last_bc_frame, count=len(st.turn_bc_texts),
                             p_s=st.turn_last_p_s, p_i=st.turn_last_p_i,
                             vap_now=now, vap_future=future,
-                            eagerness=getattr(session, "turn_eagerness", None) or self.turn_eagerness,
+                            eagerness=self._session_eagerness(session, st),
                         ):
                             self._launch_kv_backchannel(
                                 session, st, epoch, reason="acoustic_pause", bc_tier="neutral",
@@ -3196,7 +3194,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 # Stage 3 deadlock prevention: if user spoke and stayed silent for 2.0s without
                 # MaAI/LLM firing SPEAK, commit & speak instead of hanging forever.
                 if st.turn_active and not st.turn_probe_in_flight and not st.overlap_sync_in_flight:
-                    eff_eag_step = normalize_eagerness(getattr(session, "turn_eagerness", None) or self.turn_eagerness)
+                    eff_eag_step = self._session_eagerness(session, st)
                     timed_out, can_safety_commit = self.turn_policy.should_safety_commit(
                         eagerness=eff_eag_step,
                         silence_frames=st.turn_silence_frames,
@@ -3272,10 +3270,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
     # Alias expected by LocalFullDuplexAudioIO
     step_frame = step_waveform
 
+    def _session_eagerness(self, session, st):
+        requested = getattr(session, "turn_eagerness", None) or self.turn_eagerness
+        return normalize_eagerness(st.conversation.eagerness(requested))
+
     @staticmethod
     def _normalize_eagerness(value: Optional[str]) -> str:
         v = str(value or "medium").strip().lower()
-        if v in ("low", "medium", "high"):
+        if v in ("low", "medium", "high", "auto"):
             return v
         return "medium"
 
