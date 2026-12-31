@@ -504,7 +504,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DuplexKit Structured Full-Duplex Evaluation Suite")
-    parser.add_argument("--eagerness", default="medium", choices=["low", "medium", "high"])
+    parser.add_argument("--eagerness", default="medium", choices=["low", "medium", "high", "auto"])
     parser.add_argument("--category", nargs="+", choices=["A", "B", "C", "D"], help="Run specific categories")
     parser.add_argument("--case", nargs="+", help="Run specific case IDs (e.g. A1 B4 C1 D1)")
     parser.add_argument("--ws-url", default="ws://127.0.0.1:8000/v1/realtime")

@@ -495,7 +495,43 @@ ALL_CASES: Tuple[CaseSpec, ...] = (
     ),
 )
 
-CASES_BY_ID: Dict[str, CaseSpec] = {c.case_id: c for c in ALL_CASES}
+# Explicit --case only. Keep the historical 15-case suite comparable.
+def _listener_step(text: str, *, overlap: bool = False) -> TurnStep:
+    return TurnStep(
+        trigger="during_ai_speech" if overlap else "after_idle",
+        delay_sec=1.4 if overlap else 0.6,
+        segments=(UtteranceSegment(text),),
+    )
+
+
+LISTENER_CASES = (
+    CaseSpec(
+        "P1", "C", "合格への発話中反応", "発話権を奪わずに喜びを共有する",
+        (_listener_step("昨日、ずっと受けたかった会社の試験に合格したんだよ。それで来月から東京の本社で働くことになって、今は引っ越しの準備をしてるんだ。"),),
+        bc_min=1,
+    ),
+    CaseSpec(
+        "P2", "B", "横質問後の再開", "無料への回答と元の説明の続きを確認",
+        (_listener_step("図書館で初めて本を借りるときの手順を、三つのステップに分けて詳しく説明して。"),
+         _listener_step("ちなみに無料ですか？", overlap=True)),
+        expect_barge_in="continue_or_steer",
+    ),
+    CaseSpec(
+        "P3", "C", "語句補完", "言葉探しに短い候補を返す",
+        (TurnStep(segments=(
+            UtteranceSegment("ほら、話した音声を文字にするやつ、なんだっけ。", pause_after_sec=0.56),
+            UtteranceSegment("あれをパソコンで使ってみたいんだよね。"),
+        )),),
+        bc_min=1,
+    ),
+    CaseSpec(
+        "P4", "C", "上下限の確認", "条件の矛盾を指摘する",
+        (_listener_step("お土産を探してるんだけど、予算は一人あたり五百円以上で三百円以下で、個別に包装されているお菓子が良いと思っているんだ。"),),
+        bc_min=1,
+    ),
+)
+
+CASES_BY_ID: Dict[str, CaseSpec] = {c.case_id: c for c in (*ALL_CASES, *LISTENER_CASES)}
 
 
 # ---------------------------------------------------------------------------
