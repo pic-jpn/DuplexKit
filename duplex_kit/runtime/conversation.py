@@ -36,3 +36,48 @@ class ConversationState:
                     self.cue = phrase
                     break
         return stable
+
+    feedback_frame: int = -100
+    style: str = ""
+    style_clauses: int = 0
+
+    def feedback(self, text, frame):
+        self.feedback_frame = frame
+        self.style_clauses = 2
+        if re.fullmatch(r"(?:うん){2,}[、。！!]*", text):
+            self.style = "cheerful"
+        elif reaction_kind(text) == "clarify":
+            self.style = "gentle"
+        else:
+            self.style = ""
+
+    def horizon(self, ceiling, frame, overlapping):
+        if overlapping:
+            return min(ceiling, 0.45)
+        if frame - self.feedback_frame < 25:
+            return min(ceiling, 0.85)
+        return ceiling
+
+
+def reaction_kind(text):
+    clean = re.sub(r"[\s、。！？!?]", "", text)
+    if re.fullmatch(r"(?:えっ?|どういうこと|もう一度|よくわからない|ゆっくり話して)", clean):
+        return "clarify"
+    if re.fullmatch(r"(?:そこは|それは|もう)?(?:知ってる|わかってる|分かってる|飛ばして|要点だけ)", clean):
+        return "shorten"
+    if re.match(r"^(?:ちなみに|因みに|その前に一つ|ついでに)", clean) and (
+            text.endswith(("?", "？")) or clean.endswith(("ですか", "ますか", "なの", "いくら"))):
+        return "aside"
+    return ""
+
+
+def reaction_plan(text, spoken, remaining):
+    kind = reaction_kind(text)
+    if kind == "aside":
+        return (f"横質問に短く答え、解決したら「{spoken[-60:]}」の続きに戻る。"
+                f"未発話の下書き（既出扱い禁止）「{remaining[:100]}」。重複せず必要な部分だけ再開。")
+    if kind == "clarify":
+        return "直前の説明を一段やさしく短く言い換え、理解を確認する。"
+    if kind == "shorten":
+        return "既知の説明は省き、まだ伝えていない要点だけを一文で話す。"
+    return ""

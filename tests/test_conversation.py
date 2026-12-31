@@ -26,3 +26,29 @@ class ConversationTests(unittest.TestCase):
         engine.thinker.submit_provisional.assert_called_once()
         self.assertTrue(engine.thinker.submit_provisional.call_args.kwargs["idle_only"])
         engine._launch_kv_backchannel.assert_not_called()
+
+    def test_throttle_tracks_live_overlap(self):
+        engine = object.__new__(StreamingKVDuplexEngine)
+        engine.lookahead_throttle_sec = 3.5
+        st = _StreamingKVState(last_frame_idx=40)
+        session = Mock(closed=False, generation_epoch=1, _streaming_kv_state=st)
+        session.vocal_buffer.buffered_turn_seconds = 0.6
+        throttle = engine._make_lookahead_throttle_fn(session, 1)
+        self.assertFalse(throttle())
+        st.overlap_active = True
+        self.assertTrue(throttle())
+        session.generation_epoch += 1
+        self.assertFalse(throttle())
+
+    def test_feedback_and_resume(self):
+        from duplex_kit.runtime.conversation import reaction_plan
+        state = ConversationState()
+        state.feedback("えっ？", 12)
+        self.assertEqual(state.style, "gentle")
+        self.assertEqual(state.horizon(2, 14, False), 0.85)
+        self.assertEqual(state.horizon(2, 40, False), 2)
+        plan = reaction_plan("ちなみに無料ですか？", "一つ目", "二つ目")
+        self.assertIn("一つ目", plan)
+        self.assertIn("未発話", plan)
+        self.assertIn("二つ目", plan)
+        self.assertFalse(reaction_plan("止めて", "一つ目", "二つ目"))

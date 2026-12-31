@@ -36,7 +36,7 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment, is_explicit_stop
-from duplex_kit.runtime.conversation import ConversationState, EVENTS
+from duplex_kit.runtime.conversation import ConversationState, EVENTS, reaction_kind, reaction_plan
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
     TurnPolicy,
@@ -588,7 +588,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         def _should_throttle() -> bool:
             if session.closed or session.generation_epoch != epoch:
                 return False
-            return session.vocal_buffer.buffered_turn_seconds >= limit_sec
+            state = self._get_kv_state(session)
+            horizon = state.conversation.horizon(limit_sec, state.last_frame_idx, state.overlap_active)
+            return session.vocal_buffer.buffered_turn_seconds >= horizon
 
         return _should_throttle
 
@@ -1361,6 +1363,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         trace: Optional[TurnTiming] = None,
     ) -> Tuple[float, bool]:
         """Stream 80ms PCM chunks into vocal_buffer with progressive mora-weighted text tracking."""
+        with session.state_lock:
+            st = self._get_kv_state(session)
+            live = st.conversation
+            if live.style and live.style_clauses and st.last_frame_idx - live.feedback_frame < 40:
+                live.style_clauses -= 1
+                style = SpeechStyleDirective.from_name(live.style, user_tension=style.user_tension)
+                if pause_after_sec > 0:
+                    pause_after_sec *= 1.25 if live.style == "gentle" else 0.8
         clean_t = text.strip()
         if clean_t:
             print(f"[TTS-Clause] text={clean_t!r} pause={pause_after_sec:.2f}s", flush=True)
@@ -2213,6 +2223,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                 {"type": "user_overlap_transcript", "text": cur_asr, "final": True}
                             )
 
+                    if user_finished and asr_text and not is_explicit_stop(asr_text):
+                        st.conversation.feedback(asr_text, st.last_frame_idx)
+                        kind = reaction_kind(asr_text)
+                        if kind and (action != "YIELD" or kind == "aside"):
+                            action = "STEER"
                     st.overlap_last_action = action
                     fin_tag = " [FINAL]" if user_finished else ""
                     asr_log = f" asr={cur_asr!r}" if cur_asr else ""
@@ -2414,6 +2429,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 #    the Talker ALWAYS knows what was already spoken, what the user reacted to,
                 #    and that remaining/unspoken options MUST be skipped.
                 st_merge = self._get_kv_state(session)
+                feedback_plan = reaction_plan(user_reaction, committed_spoken, discarded_remaining)
                 onset_clean = (onset_spoken or "").strip()
                 has_onset_drift = bool(
                     onset_clean
@@ -2446,13 +2462,15 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch:
                         return
+                    if feedback_plan:
+                        immediate_directive = feedback_plan
                     session.current_planned_assistant_text = committed_spoken
                     st_merge.active_reaction_directive = immediate_directive
 
                 # Phase 1: Optional 1-clause reaction bridge on Talker (seq_id=0) + seq_rm rollback.
                 # Controlled independently by `enable_reaction_bridge` (NOT `enable_listening_backchannel`);
                 # when skipped, Phase 2 (`turn_plan_continue_stream`) performs the seq_rm rollback directly.
-                if self.enable_reaction_bridge:
+                if self.enable_reaction_bridge and not feedback_plan:
                     bres = self.kv_client.turn_reaction_bridge(
                         spoken_text=committed_spoken,
                         user_reaction=user_reaction,
@@ -2474,7 +2492,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
                 # 3. Launch Planner replan conditioned on `bridge_text` so Phase 2 NEVER contradicts
                 #    Phase 1, running on GPU while TTS synthesizes & plays the current clause + bridge!
-                if self.split_brain_enabled and self.thinker is not None:
+                if not feedback_plan and self.split_brain_enabled and self.thinker is not None:
                     _, replan_done_ev, replan_holder = self.thinker.submit_replan(
                         user_reaction=user_reaction,
                         ai_spoken=committed_spoken,
