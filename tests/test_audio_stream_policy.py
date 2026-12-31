@@ -49,6 +49,18 @@ class FramePrefetchTests(unittest.TestCase):
                 self.tick()
                 self.engine._launch_kv_prefetch_first_clause.assert_not_called()
 
+    def test_commit_wait_is_bounded_and_only_for_current_synthesis(self):
+        state = _StreamingKVState(turn_active=True, turn_silence_frames=9,
+                                  spec_prefetch_in_flight=True, spec_tts_epoch=4,
+                                  spec_prefetch_epoch=4, last_frame_idx=100)
+        waiting = self.engine._awaiting_first_audio
+        self.assertTrue(waiting(state))
+        self.assertFalse(waiting(replace(state, spec_prefetch_epoch=5)))
+        self.assertFalse(waiting(replace(state, spec_first_clause={"spec": 4})))
+        self.assertFalse(waiting(replace(state, turn_silence_frames=0)))
+        state.last_frame_idx += 3
+        self.assertFalse(waiting(state))
+
     def test_long_pause_threshold_uses_current_frame(self):
         self.state.turn_voiced_frames = self.state.prefetch_wait_voiced = 95
         self.state.turn_silence_frames = 11
@@ -80,6 +92,14 @@ class StreamingAudioTests(unittest.TestCase):
         self.assertEqual(self.action(vap_ready=False), "WAIT")
         self.assertEqual(self.action(p_i=1, p_w=0), "WAIT")
         self.assertEqual(self.action(vap_p_now=.2, silence_frames=13), "SPEAK")
+
+    def test_ready_clause_shortens_sustained_wait_without_cutting_short_pauses(self):
+        for length, boundary in ((50, 9), (100, 12)):
+            base = dict(voiced_frames=length, vap_p_now=.2, vap_p_fut=.3, first_clause_ready=True)
+            self.assertEqual(self.action(**base, silence_frames=boundary - 1), "WAIT")
+            self.assertEqual(self.action(**base, silence_frames=boundary), "SPEAK")
+            self.assertEqual(self.action(**base, silence_frames=boundary, vowel_stretch=True), "WAIT")
+            self.assertEqual(self.action(**base, silence_frames=boundary, p_i=.9), "WAIT")
 
     def test_narrative_pause(self):
         self.assertEqual(self.action(voiced_frames=100, silence_frames=14), "WAIT")

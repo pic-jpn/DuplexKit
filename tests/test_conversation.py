@@ -126,7 +126,9 @@ class ConversationTests(unittest.TestCase):
         brain.probe_tokens = brain.feedback_prefix = [7]
         brain._feeder = Mock()
         brain._feeder.push_and_sync.return_value = (10, 0, {})
-        brain.profile = Mock()
+        brain.profile = Mock(user_suffix="end", assistant_prefix="assistant", thought_suppress_prefix="",
+                             assistant_suffix="end", user_prefix="user")
+        brain.profile.audio_close.return_value = "audio_end"
         brain.profile.calibration.overlap_int_threshold = 0.6
         brain.driver = Mock()
         brain.driver.tokenize.return_value = [7]
@@ -140,6 +142,18 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(result["action"], expected)
             self.assertEqual(result["style"], "" if tag == 3 else "gentle")
             brain.driver.seq_rm.assert_called_with(1, 10, -1)
+        boundary, data, suffix = brain.driver.tokenize.call_args_list[-3:]
+        self.assertIn("audio_endendassistant[H]enduser", boundary.args[0])
+        self.assertIn("ちなみに無料ですか？", data.args[0])
+        self.assertFalse(data.kwargs["parse_special"])
+        self.assertTrue(suffix.kwargs["parse_special"])
+
+        brain.driver.get_logits_subset.side_effect = RuntimeError("probe failed")
+        brain.driver.seq_rm.reset_mock()
+        with self.assertRaises(RuntimeError):
+            brain.overlap_push_probe(user_finished=True, final_transcript="新しい話題")
+        brain.driver.seq_rm.assert_called_once_with(1, 10, -1)
+        self.assertEqual(brain.pos1, 10)
 
     def test_same_question_preserves_model_action(self):
         for action in ("CONTINUE", "STEER"):

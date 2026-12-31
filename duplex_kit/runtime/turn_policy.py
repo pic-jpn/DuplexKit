@@ -105,6 +105,7 @@ class TurnProbeInput:
     enable_backchannel: bool = True
     vowel_stretch: bool = False
     vap_p_fut: float = 0.5
+    first_clause_ready: bool = False
     audio_stream: bool = False
 
 
@@ -228,6 +229,8 @@ class TurnPolicy:
             pause = 7 if shift else 13
             if in_long_monologue:
                 pause = 19
+            if inp.first_clause_ready and not inp.vowel_stretch:
+                pause = min(pause, 12 if in_long_monologue else 9)
             if inp.silence_frames >= max(pause, prof.llm_fallback_sil_frames):
                 return TurnDecision("SPEAK", "audio_shift" if shift else "audio_sustained_pause")
 
@@ -326,7 +329,7 @@ class TurnPolicy:
             return False
         if voiced_frames >= 90:
             return silence_frames >= 12
-        return silence_frames >= 8 or (silence_frames >= 2 and vap_p_fut >= 0.65)
+        return silence_frames >= 6 or (silence_frames >= 2 and vap_p_fut >= 0.65)
 
     def is_overlap_user_finished(
         self,

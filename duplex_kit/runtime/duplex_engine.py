@@ -307,6 +307,8 @@ class _StreamingKVState:
     prefetch_wait_voiced: int = -1
     prefetch_attempt_frame: int = -1
     spec_prefetch_epoch: int = 0
+    spec_tts_epoch: int = -1
+    pending_commit: Optional[Tuple[int, int]] = None
     spec_prefetch_in_flight: bool = False
     spec_prefetch_voiced_frames: int = 0
     spec_prefetch_asr_text: str = ""
@@ -656,8 +658,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     return
                 tag, phrase = proposal
                 level = self._session_eagerness(session, st)
-                if level == "low" and tag != "R":
-                    return
                 self._offer_interjection(session, st, epoch, level, tag, phrase)
 
         # Preserve the ASR's punctuation for inference. Only revision checks
@@ -840,6 +840,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             enable_backchannel=self.enable_listening_backchannel,
                             vowel_stretch=bool(prosody_meta.get("vowel_stretch", False)),
                             vap_p_fut=vap_p_fut,
+                            first_clause_ready=st.spec_first_clause is not None,
                         ),
                         eagerness=eff_eagerness,
                     )
@@ -857,6 +858,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     trace.emit("decision", frame=frame_idx, action=decision.action, reason=decision.reason,
                                silence=st.turn_silence_frames, p_s=float(p_s), step_ms=step_ms)
                     if decision.action == "SPEAK":
+                        if self._awaiting_first_audio(st):
+                            return
                         if st.conversation.defer_reply(st.turn_start_frame, st.last_frame_idx, st.turn_silence_frames):
                             return
                         final_asr = st.last_asr_text
@@ -1105,6 +1108,16 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         )
         return spoken, style_dir
 
+    @staticmethod
+    def _awaiting_first_audio(st: _StreamingKVState) -> bool:
+        """Allow up to three more frames for an already synthesizing first clause."""
+        if (not st.spec_prefetch_in_flight or st.spec_tts_epoch != st.spec_prefetch_epoch
+                or st.spec_first_clause is not None or not st.turn_silence_frames):
+            return False
+        if not st.pending_commit or st.pending_commit[0] != st.spec_prefetch_epoch:
+            st.pending_commit = (st.spec_prefetch_epoch, st.last_frame_idx + 3)
+        return st.last_frame_idx < st.pending_commit[1]
+
     def _check_frame_prefetch_locked(self, session, st: _StreamingKVState, epoch: int) -> None:
         """Re-evaluate WAIT on the 80 ms clock, including pushes without new encoder rows."""
         # At most one encoder interval plus two frames for probe processing.
@@ -1177,6 +1190,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 frames_since_last_bc=0,
                 enable_backchannel=False,
                 vap_p_fut=vap_p_fut,
+                first_clause_ready=st.spec_first_clause is not None,
             ),
             eagerness=eff_eagerness,
         )
@@ -1254,6 +1268,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     if (session.closed or session.generation_epoch != epoch or not st.turn_active
                             or st.spec_prefetch_epoch != spec_epoch):
                         return
+                    st.spec_tts_epoch = spec_epoch
                 trace.emit("candidate", spec=spec_epoch, chars=len(spoken_clause))
                 tts_start = time.perf_counter()
                 wav = self.tts_backend.synthesize_clause(
@@ -2828,6 +2843,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         Thread(target=self.kv_client.overlap_end, daemon=True).start()
 
                 if is_voiced and not st.speak_in_flight:
+                    st.pending_commit = None
                     if st.stop_requested:
                         st.last_asr_text = ""
                     st.last_user_activity_ts = time.monotonic()
@@ -2974,7 +2990,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         # multi-seq, keep 100% GPU bandwidth on seq_id=0 probes & prefetch for low TTFA!
                         if (self.active_input_mode == "audio_stream" or
                                 getattr(self.thinker, "_in_process_brain", None) is None) and st.turn_voiced_frames >= 8:
-                            prov_stride = 5 if self.active_input_mode == "audio_stream" else 18
+                            prov_stride = 4 if self.active_input_mode == "audio_stream" else 18
                             if (st.turn_voiced_frames - st.sb_last_prov_voiced) >= prov_stride:
                                 st.sb_last_prov_voiced = st.turn_voiced_frames
                                 self._trigger_split_brain_provisional(session, st, epoch)
