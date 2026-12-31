@@ -177,3 +177,23 @@ class ConversationTests(unittest.TestCase):
         for case in LISTENER_CASES:
             self.assertNotIn(case, ALL_CASES)
             self.assertEqual(CASES_BY_ID[case.case_id], case)
+
+    def test_punctuation_reaches_model_but_does_not_cancel_prefix(self):
+        engine = Mock(split_brain_enabled=True, enable_listening_backchannel=True)
+        st = _StreamingKVState(turn_active=True, turn_voiced_frames=20, last_frame_idx=25)
+        text = "あの現象の名前は？"
+        StreamingKVDuplexEngine._observe_speech(engine, Mock(), st, 1, text)
+        self.assertEqual(engine.thinker.submit_listener.call_args.args[0], text)
+        self.assertEqual(st.conversation.listener_text, text[:-1])
+        st.conversation.observe((False, 0), "あの現象の名前は、という話で")
+        self.assertTrue(st.conversation.current((False, 0), st.conversation.listener_text, 27))
+
+    def test_stale_listener_callback_does_not_start_tts(self):
+        from threading import Lock
+        engine = Mock(split_brain_enabled=True, enable_listening_backchannel=True)
+        st = _StreamingKVState(turn_active=True, turn_voiced_frames=20, last_frame_idx=25)
+        session = Mock(generation_epoch=1, closed=False, state_lock=Lock())
+        StreamingKVDuplexEngine._observe_speech(engine, session, st, 1, "話の途中の認識結果")
+        session.generation_epoch += 1
+        engine.thinker.submit_listener.call_args.args[1]("C|候補？")
+        engine._offer_interjection.assert_not_called()

@@ -655,7 +655,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     return
                 self._offer_interjection(session, st, epoch, level, tag, phrase)
 
-        if self.thinker.submit_listener(context[-160:], receive):
+        # Preserve the ASR's punctuation for inference. Only revision checks
+        # use the normalized prefix, so a trailing marker cannot invalidate speech.
+        if self.thinker.submit_listener(text.strip()[-160:], receive):
             state.listener_text = context
             state.listener_frame = frame
 
