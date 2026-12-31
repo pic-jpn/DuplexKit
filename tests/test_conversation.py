@@ -66,6 +66,9 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(state.defer_reply(1, 21, 1))
         self.assertFalse(state.defer_reply(1, 27, 2))
         self.assertFalse(state.defer_reply(2, 21, 1))
+        state.synthesizing = True
+        self.assertTrue(state.defer_reply(1, 29, 8))
+        self.assertFalse(state.defer_reply(1, 35, 8))
 
     def test_auto_uses_only_within_turn_pauses(self):
         state = ConversationState()
@@ -104,6 +107,7 @@ class ConversationTests(unittest.TestCase):
                 engine.thinker.submit_listener.call_args.args[1]("R|おおっ")
                 play = worker.call_args.kwargs["target"]
                 st.turn_voiced_frames += 1
+                st.last_frame_idx += 6
                 if correction:
                     engine._observe_speech(session, st, 1, "試験に落ちた")
                 play()

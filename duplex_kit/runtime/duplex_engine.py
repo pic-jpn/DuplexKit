@@ -995,6 +995,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         candidate_turn = st.turn_start_frame
         listener = reason in ("R", "C", "Q")
         candidate_text = st.conversation.listener_text
+        if listener:
+            st.conversation.synthesizing = True
+            st.conversation.listener_frame = candidate_frame
         voiced = st.turn_voiced_frames
         emitted_copy = list(st.turn_bc_texts)
 
@@ -1027,7 +1030,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         or st.speak_in_flight
                         or session.vocal_buffer.is_speaking
                         or st.turn_start_frame != candidate_turn
-                        or st.last_frame_idx - candidate_frame > 4
+                        or (not listener and st.last_frame_idx - candidate_frame > 4)
                         or (listener and not st.conversation.current(
                             (False, candidate_turn), candidate_text, st.last_frame_idx))
                         or (not listener and (
@@ -1075,6 +1078,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             finally:
                 with session.state_lock:
                     st.bc_in_flight = False
+                    if listener and st.conversation.source == (False, candidate_turn):
+                        st.conversation.synthesizing = False
+                        if not st.conversation.reacted:
+                            st.conversation.listener_frame = -100
 
         Thread(target=_bc_worker, daemon=True).start()
 
@@ -1213,6 +1220,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         """Both callers hold session.state_lock. Only a new probe can retry a failed attempt."""
         if (st.spec_first_clause is not None or st.spec_prefetch_in_flight or st.stop_requested
                 or (source == "frame" and st.prefetch_attempt_frame == st.prefetch_wait_frame)):
+            return
+        if st.conversation.defer_reply(st.turn_start_frame, st.last_frame_idx, st.turn_silence_frames):
             return
         if not self.turn_policy.should_prefetch_first_clause(
             voiced_frames=st.turn_voiced_frames, silence_frames=st.turn_silence_frames,
