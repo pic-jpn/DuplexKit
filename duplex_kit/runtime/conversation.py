@@ -67,7 +67,8 @@ class ConversationState:
         if self.source != (False, start) or not self.clarification:
             return memo
         return (f"聴取中に条件の矛盾に気づき「{self.clarification}」と質問した。"
-                "その後の発話でも矛盾が解消していなければ、提案せず両条件を示して確認だけする。"
+                "その後の発話でも矛盾が解消していなければ、両立できない理由と確認の質問だけを一文で述べ、"
+                "そこで返事を待つこと。両立可能と仮定したり、先に提案を進めたりしない。"
                 + memo)
 
     def feedback(self, text, frame):
