@@ -36,7 +36,7 @@ THINKER_SYSTEM_PROMPT = """あなたはリアルタイム全二重音声対話AI
 5. 直前のAI発話が途中で中断されている場合、声に出した部分だけを既出として記録し、未発話の続きを既出扱いしないこと。
 6. 余計な前置き・挨拶・マークダウン記号・思考過程（`<think>` 等）は一切出力せず、指定タグのみを出力すること。"""
 
-_TAG_LINE_RE = re.compile(r"^\s*\[(transcript|acoustic|summary|intent|facts|steer|plan|candidate)\]\s*(.*)$", re.IGNORECASE)
+_TAG_LINE_RE = re.compile(r"^\s*\[(transcript|acoustic|summary|intent|facts|steer|plan)\]\s*(.*)$", re.IGNORECASE)
 _CONFIDENCE_RE = re.compile(r"\b(high|mid|low|unknown)\b", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(
     r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)",
@@ -64,7 +64,6 @@ class ThoughtBoard:
     gen_ms: float = 0.0
     model_name: str = ""
     raw_output: str = ""
-    candidate: str = ""
 
     @property
     def has_active_facts(self) -> bool:
@@ -234,7 +233,6 @@ def parse_thought_board(
         gen_ms=gen_ms,
         model_name=model_name,
         raw_output=cleaned,
-        candidate=" ".join(sections.get("candidate", [])).strip(),
     )
 
 
@@ -322,6 +320,7 @@ class _ThinkJob:
     source_voiced_frames: int = 0
     done_event: Optional[threading.Event] = None
     result_holder: Optional[List[Optional[ThoughtBoard]]] = None
+    listener: Optional[Callable[[str], None]] = None
 
 
 class SplitBrainThinker:
@@ -414,13 +413,25 @@ class SplitBrainThinker:
 
     def begin_user_turn(self) -> Tuple[int, int]:
         with self._cond:
-            if self._pending_job is not None and self._pending_job.mode == "provisional":
+            if self._pending_job is not None and self._pending_job.mode in ("provisional", "listener"):
                 self._pending_job = None
             self._abort_flag = True
             self._abort_active_conn_locked()
             ep, tid = self.board_mgr.begin_user_turn()
             self._cond.notify_all()
             return ep, tid
+
+    def submit_listener(self, transcript: str, callback: Callable[[str], None]) -> bool:
+        """Do not interrupt a plan or queue stale audio behind other work."""
+        with self._cond:
+            if self._closed or self._active_job_id or self._pending_job is not None:
+                return False
+            self._pending_job = _ThinkJob(
+                self._next_job_id, "listener", self.board_mgr.epoch, self.board_mgr.turn_id,
+                0, transcript, "", listener=callback)
+            self._next_job_id += 1
+            self._cond.notify_all()
+            return True
 
     def submit_provisional(
         self,
@@ -627,14 +638,11 @@ class SplitBrainThinker:
     def _build_user_prompt(self, job: _ThinkJob, committed_snap: ThoughtBoard) -> str:
         ctx = committed_snap.to_compact_context()
         if job.mode == "provisional":
-            suggestion = ""
-            if re.search(r"なんだっけ|何だっけ|名前が出て|なんて言う|何て言う|ほら、", job.user_transcript):
-                suggestion = "最初に[candidate] 言葉を探している場合だけ確実な候補の名詞一語（10文字以内、不明なら NONE）を出力。\n"
             return (
                 f"これまでの確定ボード:\n{ctx}\n\n"
                 f"【発話中のユーザー音声（暫定書き起こし）】\n{job.user_transcript}\n"
                 f"【観測された声の特徴】{job.acoustic_hint}\n\n"
-                f"{suggestion}以下の4項目を簡潔に出力してください:\n"
+                "以下の4項目を簡潔に出力してください:\n"
                 "[intent] 現時点の目的・条件・関心（末尾に確信度: high / mid / low / unknown）\n"
                 "[facts] 表のAIが答えるための具体的な固有名詞・知識・要点（60文字以内。不要・途中切れなら NONE）\n"
                 "[steer] 表の応答AIへの1行方針メモ（45文字以内。不要・根拠弱なら NONE）\n"
@@ -682,9 +690,10 @@ class SplitBrainThinker:
         max_tokens: int,
         think_max_tokens: int = 128,
         enable_thinking_override: Optional[bool] = None,
+        system_override: Optional[str] = None,
     ) -> Tuple[str, bool]:
         use_thinking = self.enable_thinking if enable_thinking_override is None else bool(enable_thinking_override)
-        sys_prompt = self.system_prompt
+        sys_prompt = system_override or self.system_prompt
         if use_thinking:
             sys_prompt = sys_prompt.replace(
                 "6. 余計な前置き・挨拶・マークダウン記号・思考過程（`<think>` 等）は一切出力せず、指定タグのみを出力すること。",
@@ -811,6 +820,13 @@ class SplitBrainThinker:
             t0 = time.perf_counter()
             applied_board: Optional[ThoughtBoard] = None
             try:
+                if job.listener is not None:
+                    from duplex_kit.runtime.conversation import LISTENER_PROMPT
+                    raw, aborted = self._call_thinker_stream(
+                        job.user_transcript, 16, 0, False, system_override=LISTENER_PROMPT)
+                    if not aborted:
+                        job.listener(raw)
+                    continue
                 prompt = self._build_user_prompt(job, committed_snap)
                 if job.mode == "replan":
                     # Ultra-low-latency replan while Talker speaks its 1-clause bridge

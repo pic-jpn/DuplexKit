@@ -10,14 +10,12 @@ class ConversationTests(unittest.TestCase):
         state = ConversationState()
         source = (False, 2)
         state.observe(source, "試験に受かった")
-        self.assertFalse(state.cue)
+        state.listener_frame = 10
         state.observe(source, "試験に受かったんだ")
-        self.assertEqual(state.cue, "おおっ")
+        self.assertTrue(state.current(source, "試験に受かった", 12))
+        self.assertFalse(state.current(source, "試験に受かった", 25))
         state.observe(source, "試験に落ちた")
-        self.assertFalse(state.cue)
-        state.observe(source, "試験に受かった")
-        state.observe(source, "試験に受かったら")
-        self.assertFalse(state.cue)
+        self.assertFalse(state.current(source, "試験に受かった", 13))
         self.assertEqual(state.observe((True, 12), "試験に落ちた"), "")
 
     def test_overlap_thought_is_rate_limited(self):
@@ -56,36 +54,18 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("二つ目", plan)
         self.assertFalse(reaction_plan("止めて", "一つ目", "二つ目"))
 
-    def test_completion_waits_for_personal_pause(self):
-        state = ConversationState()
-        state.observe((False, 3), "ほら音声を文字にするやつ、なんだっけ")
-        self.assertFalse(state.completion(2, "medium"))
-        self.assertEqual(state.completion(3, "medium"), "音声認識？")
-        self.assertFalse(state.completion(6, "low"))
-        state.resumed(11)
-        self.assertFalse(state.completion(3, "medium"))
-        self.assertEqual(state.completion(5, "medium"), "音声認識？")
-        state.observe((False, 3), "音声を文字にするやつ、なんだっけ、思い出した")
-        self.assertFalse(state.completion(6, "medium"))
+    def test_listener_protocol(self):
+        from duplex_kit.runtime.conversation import parse_listener_output
+        for raw in ("W", "R|", "C|<tag>", "X|え", "Q|x\ny", "R|" + "あ"*17):
+            self.assertIsNone(parse_listener_output(raw))
+        for tag in "RCQ":
+            self.assertEqual(parse_listener_output(tag + "|任意の語"), (tag, "任意の語"))
 
-    def test_model_candidate_must_match_context(self):
-        from duplex_kit.llm.thought_board import parse_thought_board
-        state = ConversationState()
-        text = "東京の赤い塔の名前なんだっけ"
-        state.observe((False, 1), text)
-        board = parse_thought_board("[candidate] 東京タワー\n[intent] recall", transcript=text)
-        state.suggest(text, "長文です。")
-        self.assertFalse(state.completion(4, "medium"))
-        state.suggest(board.transcript, board.candidate)
-        self.assertEqual(state.completion(4, "medium"), "東京タワー？")
-        state.observe((False, 1), "大阪の塔の名前なんだっけ")
-        self.assertFalse(state.completion(4, "medium"))
-
-    def test_clarification_checks_units_and_order(self):
-        from duplex_kit.runtime.conversation import clarification
-        self.assertTrue(clarification("500円以上で300円以下"))
-        self.assertFalse(clarification("300円以上で500円以下"))
-        self.assertFalse(clarification("500円以上で3人以下"))
+    def test_listener_cannot_delay_next_turn_or_wait_indefinitely(self):
+        state = ConversationState(source=(False, 1), listener_frame=20)
+        self.assertTrue(state.defer_reply(1, 21, 1))
+        self.assertFalse(state.defer_reply(1, 27, 2))
+        self.assertFalse(state.defer_reply(2, 21, 1))
 
     def test_auto_uses_only_within_turn_pauses(self):
         state = ConversationState()
@@ -108,7 +88,8 @@ class ConversationTests(unittest.TestCase):
 
         engine = object.__new__(StreamingKVDuplexEngine)
         engine.enable_listening_backchannel = True
-        engine.split_brain_enabled = False
+        engine.split_brain_enabled = True
+        engine.thinker = Mock()
         engine.turn_policy = TurnPolicy()
         engine.vap_detector = None
         engine.config = Mock(backchannel_gain=0.72)
@@ -120,7 +101,7 @@ class ConversationTests(unittest.TestCase):
             with patch("duplex_kit.runtime.duplex_engine.Thread") as worker:
                 engine._observe_speech(session, st, 1, "試験に合格した")
                 worker.assert_not_called()
-                engine._observe_speech(session, st, 1, "試験に合格したんだ")
+                engine.thinker.submit_listener.call_args.args[1]("R|おおっ")
                 play = worker.call_args.kwargs["target"]
                 st.turn_voiced_frames += 1
                 if correction:
