@@ -36,9 +36,8 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment, is_explicit_stop
-from duplex_kit.runtime.conversation import (
-    ConversationState, parse_listener_output, reaction_kind, reaction_plan,
-)
+from duplex_kit.llm.listener import parse_listener_output
+from duplex_kit.runtime.conversation import ConversationState, reaction_kind, reaction_plan
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
     TurnPolicy,
@@ -1062,6 +1061,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     )
                     if listener:
                         st.conversation.reacted = True
+                        if reason == "Q":
+                            st.conversation.clarification = bc_text
                         st.conversation.listener_frame = st.last_frame_idx
                     st.last_bc_frame = st.last_frame_idx
                     st.last_bc_tier = bc_tier
@@ -1333,7 +1334,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 res = self.kv_client.turn_prefetch_first_clause(
                     recent_bc=recent_bc,
                     temperature=self.config.llm_temperature,
-                    steer_memo=steer_memo,
+                    steer_memo=st.conversation.response_memo(st.turn_start_frame, steer_memo),
                 )
                 raw_clause = str(res.get("first_clause", "")).strip()
                 trace.emit("generated", spec=spec_epoch, chars=len(raw_clause))
@@ -1764,7 +1765,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 recent_bc=recent_bc,
                 prefill_text=acknowledgement or prefill_text,
                 prefill_is_complete=bool(acknowledgement) or prefill_is_complete,
-                steer_memo=steer_memo_now,
+                steer_memo=st_init.conversation.response_memo(st_init.turn_start_frame, steer_memo_now),
                 throttle_fn=throttle_fn,
                 fallback_user_text=sb_turn_transcript,
                 initial_style_tag="" if prefill_text else preinject_style_tag,

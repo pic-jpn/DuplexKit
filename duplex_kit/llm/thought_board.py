@@ -25,6 +25,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from duplex_kit.llm.listener import LISTENER_PROMPT
+
 THINKER_SYSTEM_PROMPT = """あなたはリアルタイム全二重音声対話AIの裏側で動く「独立思考ボード・プランナー（Planner / Thinker-model）」です。
 表側の発話モデル（Talker-model）が賢く・正確に・全二重の自然な掛け合いで応答できるよう、これまでの確定ボード（記憶）、現在の進行予定（[plan]）、ユーザーの最新発話・反応、AIの既発話・予定内容をもとに、指定されたタグ形式だけで簡潔にホワイトボードを更新してください。
 
@@ -690,10 +692,10 @@ class SplitBrainThinker:
         max_tokens: int,
         think_max_tokens: int = 128,
         enable_thinking_override: Optional[bool] = None,
-        system_override: Optional[str] = None,
+        listener: bool = False,
     ) -> Tuple[str, bool]:
         use_thinking = self.enable_thinking if enable_thinking_override is None else bool(enable_thinking_override)
-        sys_prompt = system_override or self.system_prompt
+        sys_prompt = LISTENER_PROMPT if listener else self.system_prompt
         if use_thinking:
             sys_prompt = sys_prompt.replace(
                 "6. 余計な前置き・挨拶・マークダウン記号・思考過程（`<think>` 等）は一切出力せず、指定タグのみを出力すること。",
@@ -717,7 +719,7 @@ class SplitBrainThinker:
                 temperature=0.1,
                 enable_thinking=use_thinking,
                 think_max_tokens=int(think_max_tokens),
-                **({"listener": True} if system_override is not None else {}),
+                **({"listener": True} if listener else {}),
             ):
                 if self._abort_flag or self._closed:
                     aborted = True
@@ -822,9 +824,9 @@ class SplitBrainThinker:
             applied_board: Optional[ThoughtBoard] = None
             try:
                 if job.listener is not None:
-                    from duplex_kit.runtime.conversation import LISTENER_PROMPT
                     raw, aborted = self._call_thinker_stream(
-                        job.user_transcript, 16, 0, False, system_override=LISTENER_PROMPT)
+                        job.user_transcript, max_tokens=16, think_max_tokens=0,
+                        enable_thinking_override=False, listener=True)
                     if not aborted:
                         job.listener(raw)
                     continue

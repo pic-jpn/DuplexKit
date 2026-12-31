@@ -55,7 +55,7 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(reaction_plan("止めて", "一つ目", "二つ目"))
 
     def test_listener_protocol(self):
-        from duplex_kit.runtime.conversation import parse_listener_output
+        from duplex_kit.llm.listener import parse_listener_output
         for raw in ("W", "R|", "C|<tag>", "X|え", "Q|x\ny", "R|" + "あ"*17):
             self.assertIsNone(parse_listener_output(raw))
         for tag in "RCQ":
@@ -160,3 +160,20 @@ class ConversationTests(unittest.TestCase):
         self.assertIsNone(thinker.board_mgr.provisional_board)
         self.assertTrue(brain.think_chat_stream.call_args.kwargs["listener"])
         self.assertFalse(brain.think_chat_stream.call_args.kwargs["enable_thinking"])
+
+    def test_clarification_is_grounded_in_playout_and_scoped_to_one_turn(self):
+        state = ConversationState()
+        state.observe((False, 5), "予定を変更したい")
+        self.assertEqual(state.response_memo(5, "メモ"), "メモ")
+        state.clarification = "どちらの日付ですか？"
+        self.assertIn(state.clarification, state.response_memo(5, ""))
+        self.assertEqual(state.response_memo(6, "メモ"), "メモ")
+        state.observe((False, 6), "新しい話題")
+        self.assertFalse(state.clarification)
+
+    def test_live_cases_do_not_change_default_suite(self):
+        from benchmarks.suite.cases import ALL_CASES, CASES_BY_ID, LISTENER_CASES
+        self.assertEqual(len(LISTENER_CASES), 4)
+        for case in LISTENER_CASES:
+            self.assertNotIn(case, ALL_CASES)
+            self.assertEqual(CASES_BY_ID[case.case_id], case)
