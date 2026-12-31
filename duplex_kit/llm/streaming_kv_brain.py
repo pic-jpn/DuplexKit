@@ -2956,6 +2956,7 @@ class StreamingKVBrain:
         temperature: float = 0.1,
         enable_thinking: bool = True,
         think_max_tokens: int = 128,
+        listener: bool = False,
     ) -> Iterator[str]:
         """
         Preemptive single-model Thinker on seq_id=2.
@@ -2992,6 +2993,11 @@ class StreamingKVBrain:
             asst_prefix = f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
 
         user_prompt = f"{self.profile.format_user_text_turn(user_text)}{asst_prefix}"
+        if listener:
+            user_prompt += "判定="
+            labels = ("W", "R", "C", "Q")
+            tags = self._resolve_tag_tokens(labels, labels)
+            separator = self.driver.tokenize("|「", add_special=False, parse_special=False)
 
         def _is_aborted() -> bool:
             return self._think_abort_event.is_set() or self._think_gen_id != my_gen_id
@@ -3054,6 +3060,13 @@ class StreamingKVBrain:
                     pos = self.driver.decode_tokens(chunk, pos, seq_id=self._seq_think, need_last_logit=is_last)
                     self.pos2 = pos
                     if is_last:
+                        if listener:
+                            scores = self.driver.get_logits_subset(list(tags.values()))
+                            label = max(tags, key=lambda k: scores[tags[k]])
+                            if label != "W":
+                                self.pos2 = self.driver.decode_tokens(
+                                    [tags[label], *separator], self.pos2, seq_id=self._seq_think,
+                                    need_last_logit=True)
                         next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
 
             if _is_aborted() or next_tid < 0:
@@ -3073,6 +3086,11 @@ class StreamingKVBrain:
             close_force_toks = self.driver.tokenize(f"\n{think_close}\n", add_special=False, parse_special=True)
 
             try:
+                if listener:
+                    if label == "W":
+                        yield label
+                        return
+                    yield label + "|"
                 for _ in range(total_limit):
                     if _is_aborted():
                         break
@@ -3128,6 +3146,12 @@ class StreamingKVBrain:
                     else:
                         if "<|turn>" in piece or "<turn|>" in piece or "<|im_end|>" in piece:
                             break
+                        if listener:
+                            boundary = min((piece.index(c) for c in ("」", "\n", "<") if c in piece),
+                                           default=len(piece))
+                            if boundary < len(piece):
+                                yield piece[:boundary]
+                                break
                         ans_toks += 1
                         yield piece
                         if ans_toks >= ans_budget:

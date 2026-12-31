@@ -717,6 +717,7 @@ class SplitBrainThinker:
                 temperature=0.1,
                 enable_thinking=use_thinking,
                 think_max_tokens=int(think_max_tokens),
+                **({"listener": True} if system_override is not None else {}),
             ):
                 if self._abort_flag or self._closed:
                     aborted = True

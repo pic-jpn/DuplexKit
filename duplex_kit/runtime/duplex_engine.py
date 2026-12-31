@@ -643,8 +643,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 if (session.closed or session.generation_epoch != epoch or not st.turn_active
                         or st.turn_start_frame != start or st.speak_in_flight):
                     return
+                decision = raw[:1] if raw[:1] in ("R", "C", "Q", "W") else "invalid"
                 print(f"[Listener] frame={frame}->{st.last_frame_idx} sil={st.turn_silence_frames} "
-                      f"chars={len(context)} decision={proposal[0] if proposal else ('W' if raw.strip() == 'W' else 'invalid')}", flush=True)
+                      f"chars={len(context)} decision={decision} output_chars={len(raw)} "
+                      f"valid={bool(proposal) or raw.strip() == 'W'}", flush=True)
                 if not proposal or not state.current(source, context, st.last_frame_idx):
                     state.listener_frame = -100
                     return
@@ -1057,6 +1059,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     )
                     if listener:
                         st.conversation.reacted = True
+                        st.conversation.listener_frame = st.last_frame_idx
                     st.last_bc_frame = st.last_frame_idx
                     st.last_bc_tier = bc_tier
                     st.turn_bc_texts.append(bc_text)

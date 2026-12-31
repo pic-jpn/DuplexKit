@@ -129,3 +129,30 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(session.overlap_events[-1]["action"], "STEER")
         engine._launch_kv_planner_reaction_merge.assert_called_once()
         engine._trigger_yield_and_handoff.assert_not_called()
+
+    def test_listener_uses_idle_worker_without_mutating_thought_board(self):
+        from duplex_kit.llm.thought_board import SplitBrainThinker
+        from threading import Event
+
+        release = Event()
+        started = Event()
+
+        def model(**kwargs):
+            started.set()
+            release.wait(2)
+            yield "C|候補？"
+
+        brain = Mock(model_name="test")
+        brain.think_chat_stream.side_effect = model
+        thinker = SplitBrainThinker(in_process_brain=brain)
+        self.addCleanup(thinker.close)
+        values = []
+        self.assertTrue(thinker.submit_listener("発話途中", values.append))
+        self.assertTrue(started.wait(1))
+        self.assertFalse(thinker.submit_listener("後続", values.append))
+        release.set()
+        self.assertTrue(thinker.wait_for_idle(2))
+        self.assertEqual(values, ["C|候補？"])
+        self.assertIsNone(thinker.board_mgr.provisional_board)
+        self.assertTrue(brain.think_chat_stream.call_args.kwargs["listener"])
+        self.assertFalse(brain.think_chat_stream.call_args.kwargs["enable_thinking"])
