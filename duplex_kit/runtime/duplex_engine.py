@@ -35,7 +35,7 @@ from duplex_kit.runtime.duplex_base import (
     DuplexSessionContext as NativeAudioSessionContext,
     FrameStepResult as NativeFrameStepResult,
 )
-from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe, extract_new_segment
+from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe
 from duplex_kit.llm.listener import parse_listener_output, reaction_context, response_memo
 from duplex_kit.runtime.conversation import ConversationState
 from duplex_kit.runtime.turn_policy import (
@@ -289,15 +289,10 @@ class _StreamingKVState:
     turn_last_p_i: float = 0.0
     stop_requested: bool = False
     last_asr_text: str = ""
-    last_bc_asr_tail: str = ""
+    last_bc_voiced: int = 0
     last_user_tension: str = "mid"
-    last_user_emotion: str = ""
     turn_bc_texts: List[str] = field(default_factory=list)
     session_recent_bcs: List[str] = field(default_factory=list)
-    persona_neutral_bcs: List[str] = field(
-        default_factory=lambda: ["はい", "ええ", "なるほど", "そうですね"]
-    )
-    last_bc_tier: str = "neutral"
     bc_in_flight: bool = False
     last_bc_frame: int = -100
     last_frame_idx: int = 0
@@ -532,23 +527,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
     ) -> None:
         del persona_prompt
         phrases_list: List[str] = []
-        neutral_list: List[str] = []
         if isinstance(backchannel_patterns, dict):
-            for w in backchannel_patterns.get("neutral") or []:
-                s = str(w or "").strip()
-                if s and s not in neutral_list:
-                    neutral_list.append(s)
             for key in ("neutral", "empathy"):
                 for w in backchannel_patterns.get(key) or []:
                     s = str(w or "").strip()
                     if s and s not in phrases_list:
                         phrases_list.append(s)
-        if not neutral_list:
-            neutral_list = ["はい", "ええ", "なるほど", "そうですね"]
-        st = self._get_kv_state(session)
-        st.persona_neutral_bcs = list(neutral_list)
         if not phrases_list:
-            phrases_list = ["はい", "ええ", "なるほど", "そうですね", "いいですね"]
+            return
         phrases = tuple(dict.fromkeys(phrases_list))
 
         def _warm() -> None:
@@ -789,9 +775,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     t_lvl = str(prosody_meta.get("tension_level", "") or "").strip().lower()
                     if t_lvl in ("low", "mid", "high"):
                         st.last_user_tension = t_lvl
-                    emo_ja = str(prosody_meta.get("emotion_ja", "") or "").strip()
-                    if emo_ja:
-                        st.last_user_emotion = emo_ja
                     step_ms = float(res.get("step_ms", 0.0))
                     asr_text = str(res.get("asr_text", "") or "").strip()
                     if asr_text:
@@ -814,9 +797,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
                     # 2-stage turn-taking decision: MaAI (Acoustic VAP) x LLM (Semantic)
                     eff_asr = asr_text or st.last_asr_text
-                    clean_asr = re.sub(r"\s+", "", eff_asr)
-                    new_asr_seg = extract_new_segment(st.last_bc_asr_tail, clean_asr)
-                    has_fresh_seg = (not clean_asr) or (len(new_asr_seg) >= 5)
+                    has_fresh_seg = not st.turn_bc_texts or st.turn_voiced_frames > st.last_bc_voiced
                     vap_p_now, vap_p_fut, vap_ready = (
                         self.vap_detector.snapshot() if self.vap_detector is not None else (0.5, 0.5, False)
                     )
@@ -832,7 +813,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             silence_frames=st.turn_silence_frames,
                             turn_age_frames=turn_age_frames,
                             audio_stream=self.active_input_mode == "audio_stream",
-                            has_asr_text=bool(clean_asr),
+                            has_asr_text=bool(eff_asr.strip()),
                             has_fresh_bc_segment=has_fresh_seg,
                             bc_count=len(st.turn_bc_texts),
                             frames_since_last_bc=frame_idx - st.last_bc_frame,
@@ -864,7 +845,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             return
                         final_asr = st.last_asr_text
                         st.last_asr_text = ""
-                        st.last_bc_asr_tail = ""
                         if final_asr:
                             session.pending_events.put({"type": "asr_final", "text": final_asr})
                         recent_bc_copy = list(st.turn_bc_texts)
@@ -892,7 +872,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.turn_active = False
                         st.turn_chunk_frames.clear()
                         st.turn_bc_texts.clear()
-                        st.last_bc_asr_tail = ""
                         try:
                             self.kv_client.turn_cancel()
                         except Exception:
@@ -1022,9 +1001,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                                 return
                         elif not listener and ready and future >= 0.52:
                             return
-                    if st.last_asr_text:
-                        clean_cur = re.sub(r"\s+", "", st.last_asr_text)
-                        st.last_bc_asr_tail = clean_cur[-14:] if len(clean_cur) > 14 else clean_cur
                     session.vocal_buffer.enqueue_clause_waveform(
                         wav * float(self.config.backchannel_gain),
                         text=bc_text,
@@ -1037,7 +1013,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.conversation.clarification = bc_text
                         st.conversation.listener_frame = st.last_frame_idx
                     st.last_bc_frame = st.last_frame_idx
-                    st.last_bc_tier = bc_tier
+                    st.last_bc_voiced = st.turn_voiced_frames
                     st.turn_bc_texts.append(bc_text)
                     st.session_recent_bcs.append(bc_text)
                     st.session_recent_bcs = st.session_recent_bcs[-8:]
@@ -1206,7 +1182,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         )
         final_asr = st.last_asr_text
         st.last_asr_text = ""
-        st.last_bc_asr_tail = ""
         if final_asr:
             session.pending_events.put({"type": "asr_final", "text": final_asr})
         recent_bc_copy = list(st.turn_bc_texts)
@@ -2867,7 +2842,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.turn_voiced_frames = 0
                         st.turn_consec_speak_hits = 0
                         st.turn_last_p_i = 0.0
-                        st.last_bc_asr_tail = ""
                         # Include VAD preroll so initial consonants are never clipped
                         if hasattr(session.vad, "preroll") and session.vad.preroll:
                             st.turn_chunk_frames = list(session.vad.preroll)
@@ -2905,7 +2879,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     st.turn_chunk_frames.clear()
                     st.turn_bc_texts.clear()
                     st.last_asr_text = ""
-                    st.last_bc_asr_tail = ""
                     Thread(target=self.kv_client.turn_cancel, daemon=True).start()
 
                 streaming = self.active_input_mode == "audio_stream"
