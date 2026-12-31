@@ -34,8 +34,6 @@ def response_memo(state, start, memo):
             + memo)
 
 
-def reaction_context(onset, spoken):
-    return (f"反応開始時に聞こえたのは「{onset[-80:]}」まで。現在の再生済み末尾は「{spoken[-80:]}」。"
-            "相手が何を求めているか文脈から判断し、挨拶や既出の文を繰り返さない。"
-            "関連する質問にはまず直接答え、未完の説明は必要なら具体的な続きから再開。"
-            "説明の長さや難しさは最新の要望に合わせる。")
+def reaction_context(onset, spoken, request):
+    return (f"元の依頼「{request or ''}」。割り込み開始時「{onset[-60:]}」、再生済み末尾「{spoken[-60:]}」。"
+            "関連質問には一言で答え、そのまま元の依頼の続きを最後まで話す。新しい要望を優先する。")

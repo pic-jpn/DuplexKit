@@ -339,6 +339,8 @@ class _StreamingKVState:
     # Split-Brain background thinker bridge state (zero VRAM CPU ASR + prosody)
     sb_pcm_16k: bytearray = field(default_factory=bytearray)
     sb_last_transcript: str = ""
+    original_request: str = ""
+    original_request_pcm: bytes = b""
     provisional_asr: IncrementalTranscript = field(default_factory=IncrementalTranscript)
     sb_last_acoustic: str = ""
     sb_last_prov_voiced: int = 0
@@ -1548,6 +1550,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         sb_turn_transcript = (user_transcript or st_init.last_asr_text or "").strip()
         sb_turn_acoustic = st_init.sb_last_acoustic or "特記なし"
         sb_voiced_count = int(st_init.turn_voiced_frames)
+        st_init.original_request = sb_turn_transcript
+        st_init.original_request_pcm = sb_turn_pcm
         st_init.sb_pcm_16k.clear()
         st_init.sb_last_transcript = ""
         st_init.sb_last_acoustic = ""
@@ -2468,7 +2472,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
 
                 st_merge = self._get_kv_state(session)
                 onset_clean = (onset_spoken or committed_spoken).strip()
-                immediate_directive = reaction_context(onset_clean, committed_spoken)
+                request = st_merge.original_request
+                if not request and st_merge.original_request_pcm and self._sb_asr is not None:
+                    request = self._sb_asr.transcribe_pcm_f32(st_merge.original_request_pcm, 16000)
+                immediate_directive = reaction_context(onset_clean, committed_spoken, request)
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch:
                         return

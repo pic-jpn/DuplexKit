@@ -48,7 +48,8 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(state.style, "gentle")
         self.assertEqual(state.horizon(2, 14, False), 0.85)
         self.assertEqual(state.horizon(2, 40, False), 2)
-        plan = reaction_context("一つ目", "二つ目")
+        plan = reaction_context("一つ目", "二つ目", "手順を三つ")
+        self.assertIn("手順を三つ", plan)
         self.assertIn("一つ目", plan)
         self.assertIn("二つ目", plan)
 
@@ -140,11 +141,16 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(result["style"], "" if tag == 3 else "gentle")
             brain.driver.seq_rm.assert_called_with(1, 10, -1)
 
-    def test_short_audio_without_kv_row_can_steer(self):
+    def test_same_question_preserves_model_action(self):
+        for action in ("CONTINUE", "STEER"):
+            with self.subTest(action=action):
+                self._check_question_action(action)
+
+    def _check_question_action(self, action):
         from threading import Lock
         import torch
         engine = Mock(active_input_mode="audio_stream", vap_detector=None)
-        engine.kv_client.overlap_push_probe.return_value = dict(probed=True, n_rows=0, action="STEER", style="gentle")
+        engine.kv_client.overlap_push_probe.return_value = dict(probed=True, n_rows=0, action=action, style="gentle")
         engine._sb_asr.transcribe_pcm_f32.return_value = "ちなみに無料ですか？"
         session = Mock(state_lock=Lock(), closed=False, generation_epoch=1, overlap_events=[])
         session.vocal_buffer.is_held = False
@@ -155,9 +161,13 @@ class ConversationTests(unittest.TestCase):
         StreamingKVDuplexEngine._launch_kv_overlap_probe(
             engine, session, state, None, 1, is_first=False, user_finished=True)
         session.overlap_thread.join(timeout=5)
-        self.assertEqual(session.overlap_events[-1]["action"], "STEER")
+        self.assertEqual(session.overlap_events[-1]["action"], action)
+        self.assertEqual(state.conversation.style, "gentle")
         self.assertEqual(engine.kv_client.overlap_push_probe.call_args.kwargs["final_transcript"], "ちなみに無料ですか？")
-        engine._launch_kv_planner_reaction_merge.assert_called_once()
+        if action == "STEER":
+            engine._launch_kv_planner_reaction_merge.assert_called_once()
+        else:
+            engine._launch_kv_planner_reaction_merge.assert_not_called()
         engine._trigger_yield_and_handoff.assert_not_called()
 
     def test_listener_uses_idle_worker_without_mutating_thought_board(self):

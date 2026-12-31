@@ -689,7 +689,8 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         )
         merged_prompt = "\n".join(captured_prompts)
         self.assertIn("週末の日帰り旅行ですね！", merged_prompt)
-        self.assertIn("まだお話ししていませんよ", merged_prompt)
+        self.assertIn("未紹介の案を選ばれたら未紹介と伝える", merged_prompt)
+        self.assertLess(merged_prompt.index("[memo:"), merged_prompt.rindex("あ、案1がいいね！"))
         self.assertNotIn("案1は熱海温泉プランです。", merged_prompt)
 
         # 2) Verify B6 scorer accepts seamless STEER with pushback and rejects hallucinated continuation

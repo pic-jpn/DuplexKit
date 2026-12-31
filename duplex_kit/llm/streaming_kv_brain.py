@@ -2300,21 +2300,12 @@ class StreamingKVBrain:
                 else ""
             )
             bridge_clean = (bridge_text or "").strip()
-            cont_cue = "先頭の一言に続けて違和感なく本題へ繋ぎ、" if bridge_clean else "直前の発話から自然に本題へ繋ぎ、"
-            unspoken_guard = (
-                "未紹介の案を番号で選んだ場合に限り『まだお話ししていませんよ』等と軽くツッコミを入れてから改めて案内し、"
-                "話したふりは絶対にしないこと"
+            user_msg = (
+                f"[memo: {spoken_ground}{dir_clean}\n"
+                "未紹介の案を選ばれたら未紹介と伝える。方針や思考は口にせず、本人への自然な返答だけを話す。]\n"
+                f"{u_clean}\n"
+                "（今の話に関連する質問なら、短く答えたあと、続けて元の依頼の残りも全部話してください。）"
             )
-            if dir_clean and not dir_clean.upper().startswith("NONE"):
-                user_msg = (
-                    f"{u_clean}\n"
-                    f"[memo: {spoken_ground}{dir_clean} / ※{cont_cue}{unspoken_guard}]"
-                )
-            else:
-                user_msg = (
-                    f"{u_clean}\n"
-                    f"[memo: {spoken_ground}直前に実際に声に出した内容だけを踏まえ、{cont_cue}{unspoken_guard}]"
-                )
 
             pstr = (
                 self.profile.format_user_text_turn(user_msg)
@@ -2810,8 +2801,10 @@ class StreamingKVBrain:
                 # Do not parse control tokens from the transcript.
                 probe = (self.driver.tokenize(self.profile.audio_close(self.support_stream),
                                               add_special=False, parse_special=True)
-                         + self.driver.tokenize("\n[確定書き起こし] " + final_transcript[-160:],
-                                                add_special=False, parse_special=False)
+                         + self.driver.tokenize(
+                             "\n次の確定発話を分類してください。話題に関連した問い・要望は[T]、"
+                             "制止・別の話題なら[Y]、聞いている合図だけなら[C]。\n相手の発話：「"
+                             + final_transcript[-160:] + "」", add_special=False, parse_special=False)
                          + self.driver.tokenize(self.profile.probe_suffix(False),
                                                 add_special=False, parse_special=True))
             if self._remaining_seq1() < len(probe) + len(self.feedback_prefix) + 4:
@@ -2823,37 +2816,37 @@ class StreamingKVBrain:
                 }
 
             pos1_before_probe = self.pos1
-            probe_end = self.driver.decode_tokens(probe, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
-            logits_map = self.driver.get_logits_subset(list(self.overlap_tags.values()))
-            raw = {k: logits_map[tid] for k, tid in self.overlap_tags.items()}
-            mv = max(raw.values())
-            exps = {k: math.exp(v - mv) for k, v in raw.items()}
-            z = sum(exps.values())
-            probs = {k: exps[k] / z for k in raw}
-            p_c = probs["C"]
-            p_h = probs["H"]
-            p_y = probs["Y"]
-            p_t = probs["T"]
-            p_int = 1.0 - p_c
-            thr = float(self.profile.calibration.overlap_int_threshold)
-            if user_finished:
-                # ユーザー発話終了時の最終判定: HOLD を除いた C / Y / T の条件付き確率で判定
-                z_cyt = p_c + p_y + p_t + 1e-9
-                pc_n, py_n, pt_n = p_c / z_cyt, p_y / z_cyt, p_t / z_cyt
-                p_int = 1.0 - pc_n
-                if p_int < thr:
-                    action = "CONTINUE"
-                else:
-                    action = "YIELD" if py_n >= pt_n else "STEER"
-            else:
-                if p_int < thr or (p_c >= max(p_h, p_y, p_t) and p_c >= 0.40):
-                    action = "CONTINUE"
-                else:
-                    top_int = max(("H", "Y", "T"), key=lambda k: probs[k])
-                    action = {"H": "HOLD", "Y": "YIELD", "T": "STEER"}[top_int]
-
-            style = ""
             try:
+                probe_end = self.driver.decode_tokens(probe, pos1_before_probe, seq_id=self._seq_ovl, need_last_logit=True)
+                logits_map = self.driver.get_logits_subset(list(self.overlap_tags.values()))
+                raw = {k: logits_map[tid] for k, tid in self.overlap_tags.items()}
+                mv = max(raw.values())
+                exps = {k: math.exp(v - mv) for k, v in raw.items()}
+                z = sum(exps.values())
+                probs = {k: exps[k] / z for k in raw}
+                p_c = probs["C"]
+                p_h = probs["H"]
+                p_y = probs["Y"]
+                p_t = probs["T"]
+                p_int = 1.0 - p_c
+                thr = float(self.profile.calibration.overlap_int_threshold)
+                if user_finished:
+                    # ユーザー発話終了時の最終判定: HOLD を除いた C / Y / T の条件付き確率で判定
+                    z_cyt = p_c + p_y + p_t + 1e-9
+                    pc_n, py_n, pt_n = p_c / z_cyt, p_y / z_cyt, p_t / z_cyt
+                    p_int = 1.0 - pc_n
+                    if p_int < thr:
+                        action = "CONTINUE"
+                    else:
+                        action = "YIELD" if py_n >= pt_n else "STEER"
+                else:
+                    if p_int < thr or (p_c >= max(p_h, p_y, p_t) and p_c >= 0.40):
+                        action = "CONTINUE"
+                    else:
+                        top_int = max(("H", "Y", "T"), key=lambda k: probs[k])
+                        action = {"H": "HOLD", "Y": "YIELD", "T": "STEER"}[top_int]
+
+                style = ""
                 if user_finished and action in ("CONTINUE", "STEER"):
                     tag = self.overlap_tags["C" if action == "CONTINUE" else "T"]
                     self.driver.decode_tokens([tag, *self.feedback_prefix], probe_end,
