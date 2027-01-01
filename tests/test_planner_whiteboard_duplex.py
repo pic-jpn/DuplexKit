@@ -684,7 +684,10 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         )
         merged_prompt = "\n".join(captured_prompts)
         self.assertIn("週末の日帰り旅行ですね！", merged_prompt)
-        self.assertIn("未紹介の案を選ばれたら未紹介と伝える", merged_prompt)
+        self.assertIn("割り込み開始時に未紹介の案を選ばれたら", merged_prompt)
+        self.assertIn("まだ紹介していませんよ", merged_prompt)
+        self.assertIn("伏せ字を使わず", merged_prompt)
+        self.assertIn("直前の言葉から自然につなぐ", merged_prompt)
         self.assertLess(merged_prompt.index("[memo:"), merged_prompt.rindex("あ、案1がいいね！"))
         self.assertNotIn("案1は熱海温泉プランです。", merged_prompt)
 

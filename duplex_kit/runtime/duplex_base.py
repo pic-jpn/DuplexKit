@@ -493,7 +493,7 @@ class BaseDuplexEngine:
             barge_in_triggered = True
             with session.state_lock:
                 session.generation_epoch += 1
-            fade_frame, _ = session.vocal_buffer.clear_and_barge_in_fade()
+            fade_frame, _ = session.vocal_buffer.interrupt_barge_in()
             return FrameStepResult(
                 frame_index=frame_idx,
                 ai_pcm_frame=fade_frame,

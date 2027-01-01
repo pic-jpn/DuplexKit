@@ -876,7 +876,7 @@ class DuplexAPIServer:
                 elif evt_type == "response.cancel":
                     with session.state_lock:
                         session.generation_epoch += 1
-                    session.vocal_buffer.clear_and_barge_in_fade()
+                    session.vocal_buffer.interrupt_barge_in()
                     was_ai_speaking = False
                     await _finish_response_if_active()
 

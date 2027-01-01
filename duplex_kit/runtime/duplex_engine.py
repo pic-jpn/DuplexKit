@@ -2355,8 +2355,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     while time.perf_counter() < wait_deadline and not replan_done_ev.is_set():
                         if _is_cancelled():
                             return
-                        # Stop waiting early if vocal buffer is about to run dry (< 0.25s)
-                        if session.vocal_buffer.buffered_turn_seconds < 0.25:
+                        # Reserve time for the first continuation clause and its synthesis.
+                        if session.vocal_buffer.buffered_turn_seconds < 0.65:
                             break
                         replan_done_ev.wait(timeout=0.04)
                     board_out = replan_holder[0] if (replan_holder and replan_holder[0] is not None) else None
