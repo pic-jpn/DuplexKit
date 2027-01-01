@@ -18,7 +18,7 @@ param(
     [int]$SpeechPort = 7860,
     [string]$Model = "",
     [string]$RefWav = "",
-    [string]$AsrModel = "nemotron-3.5-asr-streaming-0.6b-ja-dialogue",
+    [string]$AsrModel = "cohere-transcribe-2.0-nano",
     [switch]$Mock = $false,
     [switch]$KeepServicesRunning = $false
 )
@@ -59,6 +59,7 @@ function Resolve-Python {
 }
 
 $pyExe = Resolve-Python
+$env:DUPLEX_ASR_MODEL = $AsrModel
 $env:PYTHONPATH = $rootDir
 $env:KMP_DUPLICATE_LIB_OK = "TRUE"
 
@@ -71,7 +72,18 @@ if (-not $Mock) {
     }
     if ($useQwenTts) { $speechArgs["AsrOnly"] = $true }
     if (-not [string]::IsNullOrWhiteSpace($RefWav)) { $speechArgs["RefWav"] = $RefWav }
-    & $speechMgr @speechArgs
+    # Use the project-local speech.cpp cache for the Cohere/Irodori pair.
+    # Scope the directory to speech.cpp and respect an explicit model directory.
+    $speechModels = Join-Path $rootDir ".cache\speech.cpp\models"
+    $useLocalSpeech = -not $env:SPEECH_MODEL_DIR -and $AsrModel -eq "cohere-transcribe-2.0-nano" -and
+        (Test-Path "$speechModels\sakasegawa--cohere-transcribe-2.0-nano-GGUF\*\*.gguf") -and
+        ($useQwenTts -or (Test-Path "$speechModels\sakasegawa--Irodori-TTS-v5-Small-PDD-2step-GGUF\*\*.gguf"))
+    try {
+        if ($useLocalSpeech) { $env:SPEECH_MODEL_DIR = $speechModels }
+        & $speechMgr @speechArgs
+    } finally {
+        if ($useLocalSpeech) { $env:SPEECH_MODEL_DIR = $null }
+    }
     if ($useQwenTts) {
         Write-Host "=== [1b/3] Starting qwentts.cpp Streaming TTS Server (:7861) ===" -ForegroundColor Cyan
         & $qwenTtsMgr -Action start -Port 7861

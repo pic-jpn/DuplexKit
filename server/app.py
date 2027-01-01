@@ -609,19 +609,6 @@ class DuplexAPIServer:
                 new_latency = session.turn_latency_logs[-1]
                 last_latency_count = len(session.turn_latency_logs)
 
-            # 1. Barge-in -> standard OpenAI Realtime `input_audio_buffer.speech_started`
-            if step_res.barge_in_triggered:
-                await ws.send_json(
-                    {
-                        "type": "input_audio_buffer.speech_started",
-                        "event_id": _new_id("evt"),
-                        "audio_start_ms": int(step_res.frame_index * self.engine.frame_duration_sec * 1000),
-                        "item_id": _new_id("item"),
-                        "barge_in": True,
-                    }
-                )
-                await _finish_response_if_active()
-
             # 2. User ASR partial / final -> standard Realtime transcription events
             if step_res.user_asr_partial:
                 await ws.send_json(
@@ -659,7 +646,9 @@ class DuplexAPIServer:
                 or step_res.barge_in_triggered
                 or in_active_turn_pause
             )
-            if ai_active:
+            if ai_active and (not step_res.barge_in_triggered or active_response_id is not None):
+                if step_res.tts_timing:
+                    step_res.tts_timing.mark("dispatch")
                 if active_response_id is None and not step_res.is_backchannel_frame:
                     active_response_id = _new_id("resp")
                     active_item_id = _new_id("item")
@@ -688,6 +677,9 @@ class DuplexAPIServer:
                         "is_backchannel": bool(step_res.is_backchannel_frame),
                     }
                 )
+                if step_res.tts_timing:
+                    step_res.tts_timing.mark("ws_send", frame=step_res.frame_index, response=active_response_id)
+                    step_res.tts_timing.emit("sent")
                 if step_res.text_piece:
                     active_transcript_parts.append(step_res.text_piece)
                     await ws.send_json(
@@ -703,6 +695,20 @@ class DuplexAPIServer:
                     )
                 was_ai_speaking = not step_res.is_backchannel_frame
             elif was_ai_speaking and not turn_still_generating:
+                was_ai_speaking = False
+                await _finish_response_if_active()
+
+            # Deliver the faded tail under the interrupted response before clearing playback.
+            if step_res.barge_in_triggered:
+                await ws.send_json(
+                    {
+                        "type": "input_audio_buffer.speech_started",
+                        "event_id": _new_id("evt"),
+                        "audio_start_ms": int(step_res.frame_index * self.engine.frame_duration_sec * 1000),
+                        "item_id": _new_id("item"),
+                        "barge_in": True,
+                    }
+                )
                 was_ai_speaking = False
                 await _finish_response_if_active()
 
@@ -871,7 +877,7 @@ class DuplexAPIServer:
                 elif evt_type == "response.cancel":
                     with session.state_lock:
                         session.generation_epoch += 1
-                    session.vocal_buffer.clear_and_barge_in_fade()
+                    session.vocal_buffer.interrupt_barge_in()
                     was_ai_speaking = False
                     await _finish_response_if_active()
 

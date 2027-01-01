@@ -19,7 +19,7 @@ UI_PORT="${DUPLEX_UI_PORT:-3000}"
 SPEECH_PORT="${DUPLEX_SPEECH_PORT:-7860}"
 MODEL_PATH=""
 REF_WAV=""
-ASR_MODEL="${DUPLEX_ASR_MODEL:-nemotron-3.5-asr-streaming-0.6b-ja-dialogue}"
+ASR_MODEL="${DUPLEX_ASR_MODEL:-cohere-transcribe-2.0-nano}"
 MOCK=0
 KEEP_SERVICES=0
 
@@ -43,6 +43,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+export DUPLEX_ASR_MODEL="$ASR_MODEL"
 export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 UI_PID=""

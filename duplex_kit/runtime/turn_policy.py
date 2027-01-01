@@ -105,6 +105,8 @@ class TurnProbeInput:
     enable_backchannel: bool = True
     vowel_stretch: bool = False
     vap_p_fut: float = 0.5
+    first_clause_ready: bool = False
+    audio_stream: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,7 +123,9 @@ class TurnPolicy:
         speak_prob_paused_threshold: float = 0.52,
         bc_cooldown_floor_frames: int = 25,
         overlap_sustained_yield_frames: int = 18,
+        gemma12_text: bool = False,
     ) -> None:
+        self.gemma12_text = gemma12_text
         self.speak_prob_paused_threshold = float(speak_prob_paused_threshold)
         self.bc_cooldown_floor_frames = int(bc_cooldown_floor_frames)
         self.overlap_sustained_yield_frames = int(overlap_sustained_yield_frames)
@@ -156,6 +160,22 @@ class TurnPolicy:
         # require >= 15 silence frames (1.20s) so dramatic ~1.0s inter-sentence pauses never cut in.
         in_long_monologue = inp.voiced_frames >= 90
         min_stage1_sil = 15 if in_long_monologue else 1
+        if self.gemma12_text and not inp.audio_stream and inp.has_asr_text:
+            # A long reading can have sentence gaps beyond 1.2 s. Keep the
+            # floor through 1.6 s, including speculative first-clause rechecks.
+            if inp.voiced_frames >= 375:
+                min_stage1_sil = 20
+            elif not in_long_monologue and inp.vap_ready and prof.name == "medium":
+                # ASR can punctuate a phrase before the request resumes.
+                # Keep a 720 ms pause when the projected shift is uncertain.
+                if inp.vap_p_fut < 0.70:
+                    min_stage1_sil = 9
+                # Gemma can keep voting for a backchannel or WAIT after a
+                # short answer. Require both horizons to project a handover.
+                if (inp.voiced_frames >= 6 and not inp.vowel_stretch and inp.p_i < 0.25
+                        and inp.silence_frames >= 9
+                        and inp.vap_p_now >= 0.72 and inp.vap_p_fut >= prof.vap_turn_end_thr):
+                    return TurnDecision("SPEAK", "text_acoustic_handover")
         eff_vap_thr = max(prof.vap_turn_end_thr, 0.50) if in_long_monologue else prof.vap_turn_end_thr
         eff_fallback_sil = max(prof.llm_fallback_sil_frames, 15) if in_long_monologue else prof.llm_fallback_sil_frames
 
@@ -217,6 +237,21 @@ class TurnPolicy:
                 ):
                     return TurnDecision("SPEAK", "silence_and_llm")
 
+        # Streaming audio can keep predicting WAIT on silent encoder chunks.
+        # Protect narrative pauses and require a longer pause when MaAI predicts HOLD.
+        # In narration a strong acoustic shift is common between sentences.
+        # Only accelerate stalled WAIT probes there, not ambiguous W/S votes.
+        if (inp.audio_stream and inp.vap_ready and inp.voiced_frames >= 6
+                and inp.p_i < 0.5 and (not in_long_monologue or inp.p_s < 0.15)):
+            shift = inp.vap_p_now >= 0.72 and inp.vap_p_fut >= 0.65
+            pause = 7 if shift else 13
+            if in_long_monologue:
+                pause = 19
+            if inp.first_clause_ready and not inp.vowel_stretch:
+                pause = min(pause, 12 if in_long_monologue else 9)
+            if inp.silence_frames >= max(pause, prof.llm_fallback_sil_frames):
+                return TurnDecision("SPEAK", "audio_shift" if shift else "audio_sustained_pause")
+
         # 2. Pure noise / non-speech abort ([I])
         if (
             inp.p_i >= 0.90
@@ -226,17 +261,16 @@ class TurnPolicy:
         ):
             return TurnDecision("CANCEL", "ignore_noise")
 
-        # 3. Single-lane breath-pause backchannel:
-        #    Follows VAP theory (p_future < 0.52 = user retains future floor) & low P(S) < 0.10.
+        # 3. During a short pause a strong B vote can coexist with a small S vote.
         eff_cooldown = self.effective_bc_cooldown(eagerness)
-        in_breath_pause = 2 <= inp.silence_frames <= 15
+        in_breath_pause = 2 <= inp.silence_frames <= (6 if inp.audio_stream else 15)
         vap_user_keeps_floor = (not inp.vap_ready) or (inp.vap_p_fut < 0.52)
         if (
             inp.enable_backchannel
             and in_breath_pause
             and vap_user_keeps_floor
-            and inp.p_s < 0.10
-            and (inp.p_w + inp.p_b) >= 0.85
+            and inp.p_s < (0.20 if inp.audio_stream and inp.p_b >= .35 else .10)
+            and (inp.p_w + inp.p_b) >= (0.80 if inp.audio_stream else .85)
             and inp.p_b >= prof.bc_pb_threshold
             and inp.has_fresh_bc_segment
             and inp.turn_age_frames >= prof.bc_min_age_frames
@@ -247,6 +281,24 @@ class TurnPolicy:
             return TurnDecision("BACKCHANNEL", "breath_pause_pb")
 
         return TurnDecision("WAIT", "continue_listening")
+
+    @staticmethod
+    def narrative_boundary(p_s: float, p_i: float, vap_now: float, vap_future: float) -> bool:
+        # A projected handover inside narration is a possible clause boundary.
+        # Low VAP on both horizons often indicates a gap inside a phrase.
+        return p_s < 0.10 and p_i < 0.25 and vap_now >= 0.45 and vap_future >= 0.40
+
+    def acoustic_continuer(self, *, voiced: int, silence: int, since_bc: int, count: int,
+                           p_s: float, p_i: float, vap_now: float, vap_future: float,
+                           eagerness: Optional[str]) -> bool:
+        """One opportunity per breath, independent of encoder chunk boundaries."""
+        profile = self.profile(eagerness)
+        return (
+            silence == 3 and voiced >= max(90, profile.bc_min_voiced_frames)
+            and since_bc >= max(100, self.effective_bc_cooldown(eagerness))
+            and count < min(profile.bc_max_per_turn, 1 + voiced // 150)
+            and self.narrative_boundary(p_s, p_i, vap_now, vap_future)
+        )
 
     def should_safety_commit(
         self,
@@ -278,6 +330,7 @@ class TurnPolicy:
         is_text_only: bool = True,
         vap_p_fut: float = 0.5,
         vap_ready: bool = False,
+        listener_reacted: bool = False,
     ) -> bool:
         """Whether to speculatively prefetch the 1st clause ahead of final turn commit."""
         if voiced_frames < 6:
@@ -286,9 +339,18 @@ class TurnPolicy:
             # Never launch a ~1s blocking GPU prefetch while sil==0 (user still speaking);
             # doing so starves the next turn_push_probe() and causes sil=0 -> sil=28 TTFA spikes.
             return silence_frames >= 1 and p_s >= 0.35
-        return (silence_frames >= 1 and (p_s >= 0.16 or (p_s + p_b) >= 0.25)) or (
-            silence_frames == 0 and p_s >= 0.42
-        )
+        # Avoid speculative work on a likely continuer or mid-sentence vowel.
+        if not silence_frames:
+            return p_s >= 0.85 and vap_ready and vap_p_fut >= 0.60
+        if p_s >= 0.35:
+            return True
+        if not vap_ready:
+            return False
+        if voiced_frames >= 90:
+            # Once the listener has responded it will not contend for synthesis
+            # again during this utterance. Prepare earlier but keep the floor.
+            return silence_frames >= (7 if listener_reacted else 12)
+        return silence_frames >= 6 or (silence_frames >= 2 and vap_p_fut >= 0.65)
 
     def is_overlap_user_finished(
         self,

@@ -15,7 +15,10 @@ import urllib.parse
 import urllib.request
 from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
+
+from duplex_kit.audio.tts_timing import ClauseTiming, current_timing, start_wav
 
 try:
     import pymecari as _pymecari
@@ -300,7 +303,12 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
         conn_attr = "_bg_http_conn" if background else "_http_conn"
         eff_timeout = min(self.timeout_sec, 6.0) if background else self.timeout_sec
 
+        timing = current_timing()
+        if timing:
+            timing.mark("prepare")
         with lock:
+            if timing:
+                timing.mark("lock")
             last_exc: Optional[Exception] = None
             for _ in range(2):
                 try:
@@ -323,8 +331,17 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
                             conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         except OSError:
                             pass
+                    if timing:
+                        timing.mark("send")
                     resp = conn.getresponse()
-                    wav_bytes = resp.read()
+                    if timing:
+                        timing.mark("headers")
+                        first = resp.read(1)
+                        timing.mark("first_body")
+                        wav_bytes = first + resp.read()
+                        timing.mark("body", wav_bytes=len(wav_bytes))
+                    else:
+                        wav_bytes = resp.read()
                     if resp.status >= 400:
                         raise RuntimeError(f"TTS HTTP {resp.status}: {wav_bytes[:200]!r}")
                     return wav_bytes
@@ -456,7 +473,7 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
             else:
                 break
 
-        # 自然な語尾余韻 40ms を残してカットし、先頭 8ms フェードイン + 末尾 15ms コサインフェードアウト
+        # 自然な語尾余韻 40ms を残してカットし、先頭 8ms フェードイン + 末尾 160ms コサインフェードアウト
         end_sample = min(wav.numel(), (last_idx + 1) * frame + int(0.040 * sample_rate))
         if end_sample < int(0.18 * sample_rate):
             return wav_3d
@@ -610,6 +627,7 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         background: bool = False,
         seed_offset: int = 0,
     ) -> torch.Tensor:
+        timing = start_wav(len(text), background)
         del num_steps
         st = style or SpeechStyleDirective()
         st_name = st.style.strip().lower()
@@ -646,10 +664,15 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
         if allow_cache:
             cached_wav = self._cache_get(cache_k)
             if cached_wav is not None:
-                if st.gain != 1.0:
-                    return torch.clamp(cached_wav * float(st.gain), -0.98, 0.98)
-                return cached_wav.clone()
+                if timing:
+                    timing.mark("lookup", cache="hit")
+                out = torch.clamp(cached_wav * float(st.gain), -0.98, 0.98) if st.gain != 1.0 else cached_wav.clone()
+                if timing:
+                    timing.finish(out, self.sample_rate)
+                return out
 
+        if timing:
+            timing.mark("lookup", cache="miss" if allow_cache else "off")
         is_qwentts_cpp = self.use_pcm_streaming and (eff_voice.lower() == "ai_jp")
         tts_input = _jp_text_to_hira(clean_text) if is_qwentts_cpp else clean_text
         payload_dict: dict[str, Any] = {
@@ -683,12 +706,17 @@ class SpeechCppZeroShotTTSBackend(HTTPZeroShotTTSBackend):
 
         decoded_24k = self.normalizer.decode_wav_bytes(wav_bytes)
         cleaned_24k = self._clean_tts_tail_noise(decoded_24k, sample_rate=self.sample_rate)
+        if timing:
+            timing.mark("tail")
         base_wav_24k = self.normalizer.normalize_waveform(cleaned_24k)
+        if timing:
+            timing.mark("normalize")
         if allow_cache:
             self._cache_put(cache_k, base_wav_24k)
-        if st.gain != 1.0:
-            return torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98)
-        return base_wav_24k.clone()
+        out = torch.clamp(base_wav_24k * float(st.gain), -0.98, 0.98) if st.gain != 1.0 else base_wav_24k.clone()
+        if timing:
+            timing.finish(out, self.sample_rate)
+        return out
 
     def stream_clause(
         self,
@@ -953,6 +981,25 @@ class QueuedAudioFrame:
     is_backchannel: bool = False
     is_filler: bool = False
     clause_id: int = 0
+    timing: Optional[ClauseTiming] = None
+
+
+def trim_first_clause(wav: torch.Tensor, rate: int, timing: Optional[ClauseTiming] = None) -> torch.Tensor:
+    """Trim only a quiet prefix of a complete mono CPU waveform. Keep weak initial consonants."""
+    # Any peak above -70 dBFS stops the scan, even a single transient.
+    peaks = np.abs(wav[:rate // 2].numpy())
+    active = np.flatnonzero(peaks > 0.0003)
+    onset = int(active[0]) if active.size else None
+    cut = 0
+    if onset is not None and np.isfinite(peaks).all():
+        cut = min(rate * 320 // 1000, max(0, onset - rate * 48 // 1000))
+    if timing:
+        timing.data.update(
+            onset_ms=round(onset * 1000 / rate, 2) if onset is not None else None,
+            trimmed_ms=round(cut * 1000 / rate, 2),
+            removed_peak=float(peaks[:cut].max()) if cut else 0.0,
+        )
+    return wav[cut:]
 
 
 class StreamingVocalCordBuffer:
@@ -960,7 +1007,7 @@ class StreamingVocalCordBuffer:
     文節チャンク波形を受け取り、以下の全二重声帯機能を提供する 80ms フレームストリーマ:
     1. 文節チャンク境界での 10ms ハニングクロスフェード結合 (クリックノイズ防止)
     2. 各 80ms フレームと発声文字位置の厳密な対応付け (`spoken_text_so_far`)
-    3. ユーザー割り込み (Barge-in) 時の 5ms コサインフェードアウト即時停止 ＋ 未再生テキスト破棄
+    3. ユーザー割り込み (Barge-in) 時の 60ms コサインフェードアウト即時停止 ＋ 未再生テキスト破棄
     """
 
     def __init__(self, config: DuplexKitConfig):
@@ -975,13 +1022,16 @@ class StreamingVocalCordBuffer:
         self._cf_fade_in = (
             torch.linspace(0.0, 1.0, steps=self.crossfade_samples) if self.crossfade_samples > 0 else torch.empty(0)
         )
-        barge_fade_len = min(120, self.samples_per_frame)  # 5ms fade-out
-        self._barge_fade_curve = torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=barge_fade_len))
+        barge_fade_len = min(round(config.sample_rate * 0.060), self.samples_per_frame)
+        self._barge_fade_curve = 0.5 * (1 + torch.cos(torch.linspace(0, math.pi, barge_fade_len)))
         self.reset()
 
     def reset(self) -> None:
         with self._lock:
             self.frame_queue: Deque[QueuedAudioFrame] = deque()
+            self._steer_fade: Optional[torch.Tensor] = None
+            self._pause_at_boundary = False
+            self.popped_timing: Optional[ClauseTiming] = None
             self.tail_overlap: Optional[torch.Tensor] = None
             self._stream_residual: torch.Tensor = torch.empty(0, dtype=torch.float32)
             self._pending_stream_text: str = ""
@@ -1005,6 +1055,7 @@ class StreamingVocalCordBuffer:
             self._stream_residual = torch.empty(0, dtype=torch.float32)
             self._pending_stream_text = ""
             self.spoken_assistant_text = ""
+            self._pause_at_boundary = False
             self.last_interrupted_text = None
             self._clause_playback = {}
             self._provisional_duck_target = 1.0
@@ -1013,10 +1064,16 @@ class StreamingVocalCordBuffer:
             self._hold_just_entered = False
             self._hold_just_resumed = False
 
+    def pause_after_current_clause(self) -> None:
+        """Keep queued clauses reversible while waiting for the final STEER decision."""
+        with self._lock:
+            self._pause_at_boundary = True
+
     def set_hold(self, active: bool) -> None:
         """非破壊一時停止 (HOLD): キューを破棄せず再生を一時停止/再開する."""
         with self._lock:
             new_state = bool(active)
+            self._pause_at_boundary = False
             if new_state == self._hold_active:
                 return
             self._hold_active = new_state
@@ -1109,6 +1166,14 @@ class StreamingVocalCordBuffer:
             kept: List[QueuedAudioFrame] = [
                 f for f in self.frame_queue if (not f.is_backchannel and f.clause_id == cur_cid)
             ]
+            # Do not start the next option just because it is at the queue head.
+            if not self._clause_playback.get(cur_cid, {}).get("played_frames"):
+                kept.clear()
+            if kept:
+                # A streamed clause may end without the usual TTS pause.
+                tail = kept[-1].pcm_1d.clone()
+                tail[-self._barge_fade_curve.numel():] *= self._barge_fade_curve
+                kept[-1].pcm_1d = tail
             self.frame_queue = deque(kept)
             self.tail_overlap = None
             self._stream_residual = torch.empty(0, dtype=torch.float32)
@@ -1225,8 +1290,14 @@ class StreamingVocalCordBuffer:
         is_filler: bool = False,
         seam_already_crossfaded: bool = False,
         is_stream_chunk: bool = False,
+        timing: Optional[ClauseTiming] = None,
+        first_clause: bool = False,
     ) -> None:
+        if timing:
+            timing.mark("ready_wait")
         wav = waveform_24k.detach().cpu().float().view(-1)
+        if first_clause and not (is_stream_chunk or is_backchannel or is_filler):
+            wav = trim_first_clause(wav, self.config.sample_rate, timing)
         if is_backchannel:
             if wav.numel() == 0:
                 return
@@ -1322,6 +1393,7 @@ class StreamingVocalCordBuffer:
                                 is_backchannel=prev_f.is_backchannel,
                                 is_filler=prev_f.is_filler,
                                 clause_id=prev_f.clause_id,
+                                timing=prev_f.timing,
                             )
 
             if not is_backchannel and pause_samples == 0 and is_stream_chunk:
@@ -1426,14 +1498,21 @@ class StreamingVocalCordBuffer:
                         is_backchannel=is_backchannel,
                         is_filler=is_filler,
                         clause_id=clause_id,
+                        timing=timing,
                     )
                 )
+            if timing:
+                timing.mark("enqueue", ahead=len(self.frame_queue) - num_frames)
 
     def pop_next_frame(self) -> Tuple[torch.Tensor, str, bool, bool]:
         """
         80msの次フレーム波形 `(1, 1, 1920)`、そのフレームで発声された文字断片、無音フラグ、相槌フラグを返す.
         """
         with self._lock:
+            self.popped_timing = None
+            if self._steer_fade is not None:
+                fade, self._steer_fade = self._steer_fade, None
+                return fade, "", False, False
             if not self.frame_queue:
                 self._provisional_duck_target = 1.0
                 self._provisional_duck_current = 1.0
@@ -1441,6 +1520,16 @@ class StreamingVocalCordBuffer:
                 self._hold_just_entered = False
                 self._hold_just_resumed = False
                 return self._silent_frame, "", True, False
+
+            if self._pause_at_boundary and not self.frame_queue[0].is_backchannel:
+                head = self.frame_queue[0]
+                if not self._clause_playback[head.clause_id]["played_frames"]:
+                    self._pause_at_boundary = False
+                    self._hold_active = True
+                    self._hold_just_entered = False
+                elif len(self.frame_queue) == 1 or self.frame_queue[1].clause_id != head.clause_id:
+                    head.pcm_1d = head.pcm_1d.clone()
+                    head.pcm_1d[-self._barge_fade_curve.numel():] *= self._barge_fade_curve
 
             if self._hold_active:
                 if self._hold_just_entered:
@@ -1454,6 +1543,12 @@ class StreamingVocalCordBuffer:
                 return self._silent_frame, "", True, False
 
             item = self.frame_queue.popleft()
+            if item.timing and "ws_send_ms" not in item.timing.data:
+                self.popped_timing = item.timing
+                if "queue_ms" not in item.timing.data:
+                    item.timing.mark("queue")
+                else:
+                    item.timing.data["skipped_frames"] = item.timing.data.get("skipped_frames", 0) + 1
             if not item.is_backchannel and item.clause_id in self._clause_playback:
                 self._clause_playback[item.clause_id]["played_frames"] += 1
             if item.text_piece and not item.is_backchannel:
@@ -1485,16 +1580,27 @@ class StreamingVocalCordBuffer:
         is_muted = rms < 1e-4
         return pcm.view(1, 1, self.samples_per_frame), out_piece, is_muted, item.is_backchannel
 
+    def interrupt_steer(self) -> str:
+        """Play the cut on the next audio tick without yielding the turn."""
+        with self._lock:
+            fade, spoken = self.interrupt_barge_in()
+            if fade is not self._silent_frame:
+                self._steer_fade = fade
+            return spoken
+
     def interrupt_barge_in(self) -> Tuple[torch.Tensor, str]:
         """
         ユーザーの割り込み (Barge-in) 検知時に呼び出され、
-        1. 現在再生途中のフレームがあれば先頭 5ms (120サンプル) で滑らかにコサインフェードアウトした1フレームを返し、
+        1. 現在再生途中のフレームがあれば先頭 60ms で滑らかにコサインフェードアウトした1フレームを返し、
         2. 未再生の予約フレームキューをすべて即時破棄し、
         3. 実際に口に出し終えた時点までのテキスト (`spoken_assistant_text`) を返す.
         """
         with self._lock:
             fade_frame = self._silent_frame
-            if self.frame_queue:
+            self._steer_fade = None
+            self._pause_at_boundary = False
+            already_silent = self._hold_active and not self._hold_just_entered
+            if self.frame_queue and not already_silent:
                 head = self.frame_queue.popleft()
                 pcm = head.pcm_1d.clone() * self._provisional_duck_current
                 fade_len = min(self._barge_fade_curve.numel(), pcm.numel())
@@ -1617,6 +1723,6 @@ def create_tts_backend(config: DuplexKitConfig) -> BaseZeroShotTTSBackend:
         default_voice=config.speech_cpp_voice,
         sample_rate=config.sample_rate,
         send_style_instructions_with_ref=config.tts.send_style_instructions_with_ref,
-        asr_model=config.asr.model,
+        asr_model=config.asr.resolved_model(),
         use_pcm_streaming=use_pcm,
     )

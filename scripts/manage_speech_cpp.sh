@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manage Linux speech.cpp ASR+TTS server (irodori-tts-v5-pdd2 + nemotron ASR).
+# Manage Linux speech.cpp ASR+TTS server (irodori-tts-v5-pdd2 + Cohere Nano ASR).
 #
 # Usage:
 #   ./scripts/manage_speech_cpp.sh start [--port 7860] [--asr-model ...] [--ref-wav ...]
@@ -17,7 +17,7 @@ shift || true
 PORT="${DUPLEX_SPEECH_PORT:-7860}"
 MODEL="${DUPLEX_TTS_MODEL:-irodori-tts-v5-pdd2}"
 CODEC_DECODER="${DUPLEX_TTS_CODEC:-w384-48k}"
-ASR_MODEL="${DUPLEX_ASR_MODEL:-nemotron-3.5-asr-streaming-0.6b-ja-dialogue}"
+ASR_MODEL="${DUPLEX_ASR_MODEL:-cohere-transcribe-2.0-nano}"
 ASR_LANG="${DUPLEX_ASR_LANG:-ja}"
 VOICE_NAME="${DUPLEX_TTS_VOICE:-sample_voice}"
 REF_WAV="${ROOT_DIR}/voice/sample_voice.wav"
@@ -66,6 +66,15 @@ stop_server() {
 
 start_server() {
   if is_ready; then
+    if [[ -n "${ASR_MODEL}" ]] && ! curl -fsS "${BASE_URL}/v1/models" | python3 -c '
+import json, sys
+expected = sys.argv[1].split(":")[0].lower()
+sys.exit(not any(m["id"].split(":")[0].lower() == expected
+                 for m in json.load(sys.stdin)["data"]))
+' "${ASR_MODEL}"; then
+      echo "ASR model mismatch at ${BASE_URL}. Restart speech.cpp with ${ASR_MODEL}." >&2
+      return 1
+    fi
     echo "[OK] speech.cpp already ready at ${BASE_URL}"
     return 0
   fi

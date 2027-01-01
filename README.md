@@ -26,7 +26,7 @@ DuplexKit は「音声 I/O（ASR/TTS）」「OpenAI 互換 API サーバー（LL
         │  OpenAI 互換 /v1/audio/transcriptions & /v1/audio/speech
         ▼
 [speech.cpp Server]                  (:7860 — 外部音声バックエンド)
-  ├── ASR : nemotron-3.5-asr-streaming-0.6b-ja-dialogue
+  ├── ASR : cohere-transcribe-2.0-nano
   └── TTS : irodori-tts-v5-pdd2 (+ w384-48k ゼロショット音声クローン)
 ```
 

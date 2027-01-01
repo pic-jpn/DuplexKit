@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import asyncio
 import base64
 import json
@@ -21,11 +22,12 @@ import numpy as np
 
 from .cases import (
     ALL_CASES,
+    alternative_topic,
     CASES_BY_ID,
     DEFAULT_TTS_URL,
     WIRE_SR,
     CaseSpec,
-    SynthesizedStepAudio,
+    TurnStep,
     build_step_audio,
     write_wav_pcm16,
 )
@@ -42,6 +44,37 @@ CHUNK_MS = 80
 CHUNK_SAMPLES = int(WIRE_SR * CHUNK_MS / 1000)  # 1,920 samples
 
 
+def reaction_variants(step: TurnStep) -> dict[str, TurnStep]:
+    if not step.topics:
+        return {"": step}
+    return {
+        topic: replace(step, segments=tuple(
+            replace(seg, text=seg.text.format(topic=topic, alternative=alternative_topic(step, topic)))
+            for seg in step.segments
+        ))
+        for topic in step.topics
+    }
+
+
+def match_reaction(step: TurnStep, spoken: str) -> Optional[str]:
+    if step.topics:
+        match = re.search("|".join(map(re.escape, step.topics)), spoken)
+        return match.group() if match else None
+    return "" if re.search(step.wait_for_ai_transcript_regex, spoken) else None
+
+
+def voiced(pcm: np.ndarray) -> bool:
+    # Same normalized RMS threshold as the default input VAD.
+    return bool(pcm.size and np.mean(pcm.astype(np.float32) ** 2) >= (32768 * 0.007) ** 2)
+
+
+def is_yield_fade(start: float, transcript: str, frame_count: int, barge_ins: List[float]) -> bool:
+    # YIELD closes the original response before sending its single fade-out frame.
+    # Keep it in the recording, but do not count it as an answer to the interruption.
+    return bool(barge_ins and not transcript and frame_count == 1
+                and 0 <= round(start, 3) - barge_ins[-1] <= CHUNK_MS / 1000)
+
+
 async def run_case(
     spec: CaseSpec,
     ws_url: str,
@@ -51,13 +84,18 @@ async def run_case(
     eagerness: str,
     force_regen: bool = False,
 ) -> Tuple[CaseRunRecord, CaseScore]:
-    import websockets
+    import aiohttp
 
     # 1. Pre-synthesize all male-voice steps before opening WS so real-time pacing is exact
-    synth_steps: List[SynthesizedStepAudio] = [
-        build_step_audio(step, cache_dir=voice_cache_dir, tts_url=tts_url, force_regen=force_regen)
+    synth_steps = [
+        {key: (variant, build_step_audio(variant, cache_dir=voice_cache_dir,
+                                         tts_url=tts_url, force_regen=force_regen))
+         for key, variant in reaction_variants(step).items()}
         for step in spec.steps
     ]
+    trigger_errors = []
+    latency_events = []
+    spoken_parts = []
 
     asr_finals: List[Tuple[float, str]] = []
     user_overlaps: List[Tuple[float, str]] = []
@@ -73,19 +111,23 @@ async def run_case(
         "ai_turn_audio_start": None,  # float | None: first main-response audio delta of current AI turn
         "ai_last_audio_ts": 0.0,
         "ai_done_count": 0,
+        "main_frames": 0,
         "in_main_response": False,
         "active_ai_start_ts": None,
         "active_transcript_parts": [],
         "done": False,
     }
 
-    async with websockets.connect(ws_url, max_size=16 * 1024 * 1024, ping_interval=None) as ws:
+    async with (
+        aiohttp.ClientSession() as client,
+        client.ws_connect(ws_url, max_msg_size=16 * 1024 * 1024) as ws,
+    ):
         try:
-            await asyncio.wait_for(ws.recv(), timeout=10.0)
+            await asyncio.wait_for(ws.receive_str(), timeout=10.0)
         except asyncio.TimeoutError:
             pass
 
-        await ws.send(
+        await ws.send_str(
             json.dumps(
                 {
                     "type": "session.update",
@@ -99,7 +141,7 @@ async def run_case(
         )
         t_setup = time.monotonic() + 20.0
         while time.monotonic() < t_setup:
-            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.1, t_setup - time.monotonic()))
+            raw = await asyncio.wait_for(ws.receive_str(), timeout=max(0.1, t_setup - time.monotonic()))
             if json.loads(raw).get("type") == "session.updated":
                 break
 
@@ -123,7 +165,7 @@ async def run_case(
                     pcm_i16 = np.pad(pcm_i16, (0, CHUNK_SAMPLES - pcm_i16.size))
                 user_chunks.append((now_rel, pcm_i16))
                 b64 = base64.b64encode(pcm_i16.tobytes()).decode("ascii")
-            await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
+            await ws.send_str(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
             return now_rel
 
         async def _send_silence_for(sec: float) -> None:
@@ -134,17 +176,19 @@ async def run_case(
         async def recv_loop() -> None:
             while not state["done"]:
                 try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                    raw = await asyncio.wait_for(ws.receive_str(), timeout=0.25)
                 except asyncio.TimeoutError:
                     continue
-                except websockets.exceptions.ConnectionClosed:
-                    return
                 msg = json.loads(raw)
                 mtype = msg.get("type", "")
                 now_rel = time.monotonic() - t0
                 at = round(now_rel, 3)
 
-                if mtype == "response.created":
+                if mtype == "duplex.telemetry" and msg.get("turn_latency"):
+                    latency_events.append({"received_sec": at, **msg["turn_latency"]})
+                elif mtype == "response.created":
+                    state["main_frames"] = 0
+                    state["ai_turn_audio_start"] = None
                     state["in_main_response"] = True
                     state["active_ai_start_ts"] = None
                     state["active_transcript_parts"] = []
@@ -154,7 +198,9 @@ async def run_case(
                         pcm = np.frombuffer(base64.b64decode(delta), dtype=np.int16)
                         ai_chunks.append((now_rel, pcm))
                         state["ai_last_audio_ts"] = now_rel
-                        if state["in_main_response"]:
+                        if state["in_main_response"] and not msg.get("is_backchannel"):
+                            state["main_frames"] += 1
+                        if state["in_main_response"] and not msg.get("is_backchannel") and voiced(pcm):
                             if state["ai_turn_audio_start"] is None:
                                 state["ai_turn_audio_start"] = now_rel
                             if state["active_ai_start_ts"] is None:
@@ -167,14 +213,13 @@ async def run_case(
                         asr_finals.append((at, txt))
                 elif mtype == "response.audio_transcript.delta":
                     delta_txt = msg.get("delta") or ""
-                    if delta_txt:
+                    if delta_txt and state["in_main_response"]:
+                        spoken_parts.append((at, delta_txt))
                         state["active_transcript_parts"].append(delta_txt)
                 elif mtype == "response.audio_transcript.done":
                     txt = (msg.get("transcript") or "").strip() or "".join(state["active_transcript_parts"]).strip()
                     start_t = state["active_ai_start_ts"]
-                    if start_t is None:
-                        start_t = now_rel
-                    if txt:
+                    if start_t is not None and not is_yield_fade(start_t, txt, state["main_frames"], barge_ins):
                         ai_responses.append(
                             AIResponseRecord(
                                 start_sec=round(float(start_t), 3),
@@ -182,10 +227,10 @@ async def run_case(
                                 transcript=txt,
                             )
                         )
+                        state["ai_done_count"] += 1
                     state["in_main_response"] = False
                     state["active_ai_start_ts"] = None
                     state["active_transcript_parts"] = []
-                    state["ai_done_count"] += 1
                 elif mtype == "duplex.backchannel" and msg.get("role") == "assistant":
                     txt = (msg.get("text") or "").strip()
                     if txt:
@@ -195,57 +240,83 @@ async def run_case(
                     if txt:
                         user_overlaps.append((at, txt))
 
+        async def wait_for_reply(done_before: int, barge_ins_before: int, step_end: float, timeout_sec: float):
+            """Keep driving the realtime server until completion or audio inactivity."""
+            while True:
+                await _send_frame(None)
+                now = time.monotonic() - t0
+                last_audio = state["ai_last_audio_ts"]
+                if len(barge_ins) > barge_ins_before:
+                    # A YIELD ends the interrupted response, not the new reply.
+                    complete = any(r.start_sec >= barge_ins[-1] for r in ai_responses)
+                else:
+                    complete = state["ai_done_count"] > done_before
+                if complete and not state["in_main_response"] and now - last_audio >= 1.2:
+                    return
+                if now - max(step_end, last_audio) >= timeout_sec:
+                    if state["in_main_response"]:
+                        trigger_errors.append(f"AI audio stalled for {timeout_sec:g}s before completion")
+                    return
+
         async def send_loop() -> None:
             try:
-                for idx, (step, synth) in enumerate(zip(spec.steps, synth_steps)):
-                    prev_done = state["ai_done_count"]
+                for idx, (step, variants) in enumerate(zip(spec.steps, synth_steps)):
+                    key = ""
+                    heard = ""
                     if step.trigger == "after_idle":
-                        if idx == 0:
-                            await _send_silence_for(step.delay_sec)
-                        else:
-                            # Wait for previous AI turn to finish (transcript.done + audio quiet)
-                            wait_until = time.monotonic() + spec.steps[idx - 1].response_timeout_sec
-                            while time.monotonic() < wait_until:
-                                await _send_frame(None)
-                                now_rel = time.monotonic() - t0
-                                quiet_s = now_rel - state["ai_last_audio_ts"]
-                                if state["ai_done_count"] > prev_done - 1 and state["ai_done_count"] >= 1 and quiet_s >= 0.75:
-                                    break
-                            await _send_silence_for(step.delay_sec)
+                        await _send_silence_for(step.delay_sec)
                     elif step.trigger == "during_ai_speech":
-                        # Wait until AI actually starts outputting audio, then either:
-                        # - wait for `wait_for_ai_transcript_regex` to match in live AI transcript + `delay_sec`
-                        #   (capped at `max_wait_ai_sec` after AI audio start), or
-                        # - wait `delay_sec` after AI audio start.
-                        state["ai_turn_audio_start"] = None
-                        pat = re.compile(step.wait_for_ai_transcript_regex) if step.wait_for_ai_transcript_regex else None
-                        matched_ts: Optional[float] = None
-                        wait_until = time.monotonic() + max(12.0, float(step.max_wait_ai_sec) + 4.0)
-                        while time.monotonic() < wait_until:
+                        if idx == 0:
+                            raise ValueError("An overlap requires a preceding user step")
+                        key = None
+                        matched_ts = None
+                        deadline = time.monotonic() + step.max_wait_ai_sec + 12
+                        while time.monotonic() < deadline:
                             await _send_frame(None)
-                            st_ts = state["ai_turn_audio_start"]
-                            if st_ts is None:
-                                continue
                             now_rel = time.monotonic() - t0
-                            elapsed = now_rel - st_ts
-                            if pat is not None:
-                                cur_tr = "".join(state["active_transcript_parts"])
-                                if matched_ts is None and pat.search(cur_tr):
-                                    matched_ts = now_rel
-                                if matched_ts is not None and (now_rel - matched_ts) >= step.delay_sec:
-                                    break
-                                if elapsed >= float(step.max_wait_ai_sec):
-                                    break
-                            elif elapsed >= step.delay_sec:
+                            start = state["ai_turn_audio_start"]
+                            if start is None:
+                                continue
+                            if not state["in_main_response"] or now_rel - start > step.max_wait_ai_sec:
                                 break
+                            heard = "".join(state["active_transcript_parts"])
+                            if step.reject_if_heard and re.search(step.reject_if_heard, heard):
+                                break
+                            candidate = match_reaction(step, heard)
+                            if candidate is None:
+                                continue
+                            if matched_ts is None:
+                                matched_ts = now_rel
+                            if now_rel - matched_ts >= step.delay_sec:
+                                if step.topics and any(t != candidate and t in heard for t in step.topics):
+                                    break
+                                key = candidate
+                                break
+                        if key is None:
+                            trigger_errors.append(f"{step.label}: overlap trigger not reached, heard={heard!r}")
+                            # The reaction window closed, but the previous reply may
+                            # still be playing. Drain it and skip dependent steps.
+                            await wait_for_reply(done_before, barge_ins_before, step_end,
+                                                 spec.steps[idx - 1].response_timeout_sec)
+                            break
 
+                    step, synth = variants[key]
+                    done_before = state["ai_done_count"]
+                    barge_ins_before = len(barge_ins)
                     # Stream the male-voice user PCM at 80ms cadence
-                    step_start = time.monotonic() - t0
+                    last_voiced = None
                     n_chunks = (synth.pcm_i16.size + CHUNK_SAMPLES - 1) // CHUNK_SAMPLES
                     for k in range(n_chunks):
                         ch = synth.pcm_i16[k * CHUNK_SAMPLES : (k + 1) * CHUNK_SAMPLES]
-                        await _send_frame(ch)
-                    step_end = time.monotonic() - t0
+                        sent = await _send_frame(ch)
+                        if k == 0:
+                            step_start = sent
+                        if voiced(ch):
+                            last_voiced = sent
+                    step_end = sent
+                    if last_voiced is None:
+                        trigger_errors.append(f"{step.label}: no voiced user audio")
+                        return
 
                     abs_pauses = [
                         (round(step_start + ps, 3), round(step_start + pe, 3))
@@ -259,58 +330,26 @@ async def run_case(
                             start_sec=round(step_start, 3),
                             end_sec=round(step_end, 3),
                             pause_intervals_abs=abs_pauses,
+                            last_voiced_sec=round(last_voiced, 3),
+                            heard=heard,
+                            topic=key,
+                            user_text="".join(seg.text for seg in step.segments),
                         )
                     )
 
                     # If next step is NOT during_ai_speech, wait for AI response to complete
                     next_is_overlap = (idx + 1 < len(spec.steps)) and (spec.steps[idx + 1].trigger == "during_ai_speech")
                     if not next_is_overlap:
-                        done_before = state["ai_done_count"]
-                        barge_ins_before = len(barge_ins)
-                        hard_deadline = time.monotonic() + max(28.0, step.response_timeout_sec)
-                        idle_deadline = time.monotonic() + step.response_timeout_sec
-                        seen_response = False
-                        while time.monotonic() < hard_deadline:
-                            await _send_frame(None)
-                            now_rel = time.monotonic() - t0
-                            if step.trigger == "during_ai_speech" and len(barge_ins) > barge_ins_before:
-                                # When a barge-in (YIELD) happened during this overlap step, ignore the
-                                # interrupted AI turn finishing and wait for the NEW post-barge-in reply!
-                                if any(r.start_sec >= step_start for r in ai_responses):
-                                    seen_response = True
-                            elif state["ai_done_count"] > done_before:
-                                seen_response = True
-                            if seen_response and (now_rel - state["ai_last_audio_ts"]) >= 1.2:
-                                break
-                            # If AI is still actively streaming audio, keep waiting up to hard_deadline
-                            ai_actively_streaming = (
-                                state["ai_last_audio_ts"] > step_end
-                                and (now_rel - state["ai_last_audio_ts"]) < 1.8
-                            )
-                            if not ai_actively_streaming and time.monotonic() >= idle_deadline:
-                                break
-                            # Also finish cleanly if CONTINUE finished an already-started turn (only when NO barge-in occurred!)
-                            if (
-                                step.trigger == "during_ai_speech"
-                                and len(barge_ins) == 0
-                                and state["ai_done_count"] >= 1
-                                and (now_rel - step_end) >= 2.5
-                                and (now_rel - state["ai_last_audio_ts"]) >= 1.2
-                            ):
-                                break
+                        await wait_for_reply(done_before, barge_ins_before, step_end, step.response_timeout_sec)
                 await _send_silence_for(0.5)
                 # Flush any in-progress transcript that was still streaming at session end
-                if state["active_transcript_parts"]:
+                if state["active_ai_start_ts"] is not None:
                     rem_txt = "".join(state["active_transcript_parts"]).strip()
-                    if rem_txt:
-                        st_t = state["active_ai_start_ts"] if state["active_ai_start_ts"] is not None else (time.monotonic() - t0)
-                        ai_responses.append(
-                            AIResponseRecord(
-                                start_sec=round(float(st_t), 3),
-                                done_sec=round(time.monotonic() - t0, 3),
-                                transcript=rem_txt,
-                            )
-                        )
+                    ai_responses.append(AIResponseRecord(
+                        start_sec=round(state["active_ai_start_ts"], 3),
+                        done_sec=round(time.monotonic() - t0, 3),
+                        transcript=rem_txt,
+                    ))
                     state["active_transcript_parts"] = []
             finally:
                 state["done"] = True
@@ -362,6 +401,9 @@ async def run_case(
         eagerness=eagerness,
         duration_sec=total_dur,
         steps=step_timelines,
+        trigger_errors=trigger_errors,
+        latency_events=latency_events,
+        spoken_parts=spoken_parts,
         asr_finals=asr_finals,
         user_overlaps=user_overlaps,
         ai_responses=ai_responses,
@@ -372,10 +414,12 @@ async def run_case(
     )
     sc = score_case(spec, rec)
 
+    ttfa = sc.metrics["ttfa_ms"]
+    display_ttfa = f"{ttfa}ms" if ttfa is not None else sc.metrics["ttfa_kind"]
     status_tag = "PASS" if sc.passed else "FAIL"
     print(f"\n=== [{status_tag}] {spec.case_id} ({spec.category}): {spec.title} ({total_dur:.1f}s) ===", flush=True)
     print(
-        f"  TTFA={sc.metrics.get('ttfa_ms')}ms | cut_in={sc.metrics.get('premature_cut_ins')} | "
+        f"  TTFA={display_ttfa} | cut_in={sc.metrics.get('premature_cut_ins')} | "
         f"bc={sc.metrics.get('bc_count')} {sc.metrics.get('bc_texts')} | barge_ins={barge_ins}",
         flush=True,
     )
@@ -411,6 +455,14 @@ def select_cases(categories: Optional[List[str]], case_ids: Optional[List[str]])
 
 async def main_async(args: argparse.Namespace) -> None:
     selected = select_cases(args.category, args.case)
+    if args.overlap_wait_sec is not None:
+        selected = [
+            replace(spec, steps=tuple(
+                replace(step, max_wait_ai_sec=args.overlap_wait_sec)
+                if step.trigger == "during_ai_speech" and step.wait_for_ai_transcript_regex else step
+                for step in spec.steps
+            )) for spec in selected
+        ]
     out_dir = Path(args.out_dir or f"eval_outputs/suite_{args.eagerness}")
     voice_cache_dir = Path(args.voice_cache_dir)
 
@@ -436,7 +488,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DuplexKit Structured Full-Duplex Evaluation Suite")
-    parser.add_argument("--eagerness", default="medium", choices=["low", "medium", "high"])
+    parser.add_argument("--eagerness", default="medium", choices=["low", "medium", "high", "auto"])
     parser.add_argument("--category", nargs="+", choices=["A", "B", "C", "D"], help="Run specific categories")
     parser.add_argument("--case", nargs="+", help="Run specific case IDs (e.g. A1 B4 C1 D1)")
     parser.add_argument("--ws-url", default="ws://127.0.0.1:8000/v1/realtime")
@@ -444,7 +496,11 @@ def main() -> None:
     parser.add_argument("--voice-cache-dir", default="eval_outputs/test_suite_voices")
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--regen-voices", action="store_true", help="Force re-synthesis of cached male user WAVs")
+    parser.add_argument("--overlap-wait-sec", type=float,
+                        help="Time allowed for a spoken topic to trigger the user reaction")
     args = parser.parse_args()
+    if args.overlap_wait_sec is not None and args.overlap_wait_sec <= 0:
+        parser.error("--overlap-wait-sec must be positive")
     asyncio.run(main_async(args))
 
 

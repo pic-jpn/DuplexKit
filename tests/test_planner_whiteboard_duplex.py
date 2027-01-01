@@ -311,22 +311,28 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
 
         cfg = DuplexKitConfig()
         cfg.thinker.enabled = True
-        cfg.duplex.enable_reaction_bridge = True
+        # Explicit preference reactions still use the model when generic bridges are off.
+        cfg.duplex.enable_reaction_bridge = False
         tts = ProceduralFormantTTSBackend(sample_rate=cfg.sample_rate)
         engine = StreamingKVDuplexEngine(config=cfg, tts_backend=tts, kv_brain=brain, enable_split_brain=True)
         try:
             session = engine.start_session(persona_prompt="テストAI")
             driver.set_scripted_replies(
                 [
-                    "案1ですね！」",
+                    "箱根、素敵ですね！」",
                     "では箱根のモデルコースをご案内しますね。」",
                 ]
             )
-            # Seed vocal buffer with 2 short clauses: clause 1 playing (< 18 frames), clause 2 unplayed
+            # The user selects a name only after hearing the first option.
             session.vocal_buffer.start_new_assistant_turn()
             wav1 = tts.synthesize_clause("案1は箱根。", session.speaker_profile)
             wav2 = tts.synthesize_clause("案2は軽井沢。", session.speaker_profile)
             session.vocal_buffer.enqueue_clause_waveform(wav1, text="案1は箱根。")
+            for _ in range(100):
+                session.vocal_buffer.pop_next_frame()
+                if session.vocal_buffer.spoken_assistant_text == "案1は箱根。":
+                    break
+            self.assertEqual(session.vocal_buffer.spoken_assistant_text, "案1は箱根。")
             session.vocal_buffer.enqueue_clause_waveform(wav2, text="案2は軽井沢。")
             session.current_planned_assistant_text = "案1は箱根。案2は軽井沢。"
 
@@ -340,12 +346,12 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
                 drop_current_clause=False,
             )
             session.active_gen_thread.join(timeout=5.0)
-            self.assertIn("案1ですね！", session.current_planned_assistant_text)
+            self.assertIn("箱根、素敵ですね！", session.current_planned_assistant_text)
             self.assertIn("箱根のモデルコース", session.current_planned_assistant_text)
             self.assertNotIn("案2は軽井沢", session.current_planned_assistant_text)
             # Verify replan received bridge_text and zero overlap between played & unplayed
             self.assertTrue(replan_prompts)
-            self.assertIn("AIの直後の受け一言（確定済）: 案1ですね！", replan_prompts[-1])
+            self.assertIn("AIの直後の受け一言（確定済）: 箱根、素敵ですね！", replan_prompts[-1])
             self.assertIn("再生済み（相手に聞こえた分）: 案1は箱根。", replan_prompts[-1])
             self.assertNotIn("未再生（聞こえていない・破棄済み）: 案1は箱根。", replan_prompts[-1])
 
@@ -430,6 +436,46 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
             if engine.thinker is not None:
                 engine.thinker.close()
 
+    def test_standalone_stop_closes_topic_in_audio_and_kv(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver, profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192, n_seq_max=3, enable_think_seq=False, enable_prosody=False,
+        )
+        cfg = DuplexKitConfig()
+        cfg.thinker.enabled = False
+        engine = StreamingKVDuplexEngine(
+            config=cfg, tts_backend=ProceduralFormantTTSBackend(sample_rate=cfg.sample_rate),
+            kv_brain=brain, enable_split_brain=False,
+        )
+        try:
+            session = engine.start_session(persona_prompt="テストAI")
+            brain.turn_push_probe(text="そこまでで大丈夫だよ。")
+            state = engine._get_kv_state(session)
+            driver.set_scripted_replies(["ここで止めますね。」"])
+            state.stop_requested = True
+            state.speak_in_flight = True
+            engine._launch_kv_speak_stream(session, session.generation_epoch)
+            session.active_gen_thread.join(timeout=5)
+            self.assertFalse(session.active_gen_thread.is_alive())
+            self.assertFalse(state.stop_requested)
+            self.assertEqual(brain.turn_history[-1][1], "ここで止めますね。")
+            self.assertEqual(session.current_planned_assistant_text, "ここで止めますね。")
+            self.assertTrue(session.vocal_buffer.is_speaking_turn)
+            # Playback can still pause background thinking. Verify that the next
+            # foreground probe can acquire the KV lock on a different thread.
+            results = []
+            probe = threading.Thread(
+                target=lambda: results.append(brain.turn_push_probe(text="今どこまで話した？")),
+                daemon=True,
+            )
+            probe.start()
+            probe.join(timeout=5)
+            self.assertFalse(probe.is_alive())
+            self.assertTrue(results[0]["probed"])
+        finally:
+            engine.close()
+
     def test_unspoken_yield_never_pollutes_kv_or_clobbers_prior_turn(self) -> None:
         driver = _FakeKVDriver()
         brain = StreamingKVBrain(
@@ -467,21 +513,15 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         self.assertNotIn("「…」", decoded_joined)
         self.assertIn("[I]", decoded_joined)
 
-    def test_two_tier_bc_rotation_and_opener_dedup(self) -> None:
-        st = _StreamingKVState(persona_neutral_bcs=["はい", "ええ", "なるほど"])
-        b1 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
-        st.session_recent_bcs.append(b1)
-        b2 = StreamingKVDuplexEngine._pick_cached_neutral_bc(st)
-        self.assertNotEqual(b1, b2)
+    def test_model_backchannel_can_be_a_question(self):
+        text, style = StreamingKVBrain._clean_and_parse_bc_output(
+            "[G]文字起こし？」", quote_open="「", quote_close="」")
+        self.assertEqual((text, style), ("文字起こし？", "gentle"))
 
-        # Opener deduplication when listening backchannel was "いいですね" or "わあ、いいですね"
-        stripped = StreamingKVDuplexEngine._strip_duplicate_bc_opener(
-            "わあ、いいですね！星空の感動が目に浮かびます。",
-            ["いいですね"],
-        )
-        self.assertEqual(stripped, "星空の感動が目に浮かびます。")
-        self.assertTrue(StreamingKVDuplexEngine._is_duplicate_bc_phrase("わあ、いいですね！", ["いいですね"]))
-        self.assertFalse(StreamingKVDuplexEngine._is_duplicate_bc_phrase("東京が日本の首都です。", ["いいですね"]))
+    def test_prefetch_preserves_model_wording(self):
+        engine = object.__new__(StreamingKVDuplexEngine)
+        text = "いいですね！星空の感動が目に浮かびます。"
+        self.assertEqual(engine._parse_prefetched_clause(text, ["いいですね"])[0], text)
 
     def test_prosody_contour_note_and_long_monologue_floor_holding(self) -> None:
         snap_stretch = ProsodySnapshot(vowel_stretch=True, tail_silence_ms=40.0)
@@ -615,6 +655,83 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         self.assertFalse(res2["is_complete"])
         self.assertIn("「竹林の小径」", res2["first_clause"])
 
+    def test_yield_playback_evidence_survives_ack_and_prefetch(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver, n_ctx=8192, n_seq_max=2, enable_think_seq=False,
+            enable_prosody=False, asr_transcribe_fn=lambda pcm, sr: "",
+        )
+        heard = "最初は姫路城です。"
+        draft = "続いて屋久島です。"
+        brain.turn_push_probe(text="世界遺産を教えて")
+        driver.set_scripted_replies([heard + draft + "」"])
+        list(brain.turn_speak_stream())
+        brain.turn_sync_interrupt(action="YIELD", spoken_text=heard)
+        self.assertEqual(brain.turn_history[-1][1], heard)
+
+        def note():
+            tokens = brain._build_turn_close_note_tokens([], steer_memo=draft)
+            return "".join(driver.token_to_piece(t) for t in tokens)
+
+        for question in ("もう十分です", "今話した場所は？"):
+            brain.turn_push_probe(text=question)
+            self.assertIn(heard, note())
+            self.assertNotIn(draft, note())
+            driver.set_scripted_replies(["わかりました。」"])
+            list(brain.turn_speak_stream())
+        self.assertNotIn(heard, note())
+
+    def test_brief_reaction_stops_before_next_option(self):
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(driver=driver, n_ctx=8192, n_seq_max=2,
+                                 enable_think_seq=False, enable_prosody=False)
+        driver.set_scripted_replies(["景色が魅力です。次に清水寺です。」"])
+        events = list(brain.turn_plan_continue_stream(
+            user_reaction="もっと短くひと言でまとめて。", spoken_text="鳥居が圧巻で、",
+            plan_directive="次に清水寺を紹介する", max_tokens=60))
+        self.assertEqual(events[-1]["text"], "景色が魅力です。")
+
+    def test_partial_quoted_name_is_distinct_from_interrupted_description(self):
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(driver=driver, n_ctx=8192, n_seq_max=2, enable_think_seq=False,
+                                 enable_prosody=False, asr_transcribe_fn=lambda pcm, sr: "")
+        brain.turn_push_probe(text="紹介したものだけ名前を教えて")
+        brain._interrupt_replies_left = 1
+        for heard, partial in [("まずは「古都京都の文化", True), ("「姫路城」です。白鷺城", False)]:
+            brain._last_turn_interrupted_spoken = heard
+            tokens = brain._build_turn_close_note_tokens([])
+            note = "".join(driver.token_to_piece(t) for t in tokens)
+            self.assertEqual("最後の引用は途中" in note, partial)
+
+    def test_names_only_after_interrupt_does_not_add_commentary(self):
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(driver=driver, n_ctx=8192, n_seq_max=2, enable_think_seq=False,
+                                 enable_prosody=False, asr_transcribe_fn=lambda pcm, sr: "")
+        brain.turn_push_probe(text="世界遺産を教えて")
+        driver.set_scripted_replies(["姫路城です。次に屋久島です。」"])
+        list(brain.turn_speak_stream())
+        brain.turn_sync_interrupt(action="YIELD", spoken_text="姫路城です。")
+        brain.turn_push_probe(text="紹介したものだけ、名前を教えて。")
+        driver.set_scripted_replies(["姫路城です。途中でした。」"])
+        list(brain.turn_speak_stream())
+        self.assertEqual(brain.turn_history[-1][1], "姫路城です。")
+
+    def test_reaction_continues_open_phrase_without_replaying_it(self):
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver, profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+            n_ctx=8192, n_seq_max=2, enable_think_seq=False, enable_prosody=False,
+        )
+        driver.set_scripted_replies(["一日楽しめます。」"])
+        from unittest.mock import patch
+        with patch.object(driver, "tokenize", wraps=driver.tokenize) as tokenize:
+            events = list(brain.turn_plan_continue_stream(
+                user_reaction="箱根がいいね", bridge_text="", plan_directive="詳細を話す",
+                spoken_text="箱根です。温泉が充実していて、", unplayed_text="次は鎌倉です。", max_tokens=40,
+            ))
+        self.assertTrue(any(call.args[0].endswith("「温泉が充実していて、") for call in tokenize.call_args_list))
+        self.assertEqual(events[-1]["text"], "一日楽しめます。")
+
     def test_b6_unspoken_reaction_prompt_grounding_and_scorer(self) -> None:
         from benchmarks.suite.cases import ALL_CASES
         from benchmarks.suite.scorer import AIResponseRecord, CaseRunRecord, StepTimeline, score_case
@@ -650,7 +767,11 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         )
         merged_prompt = "\n".join(captured_prompts)
         self.assertIn("週末の日帰り旅行ですね！", merged_prompt)
-        self.assertIn("まだお話ししていませんよ", merged_prompt)
+        self.assertIn("割り込み開始時に未紹介の案を選ばれたら", merged_prompt)
+        self.assertIn("まだ紹介していませんよ", merged_prompt)
+        self.assertIn("伏せ字を使わず", merged_prompt)
+        self.assertIn("直前の言葉から自然につなぐ", merged_prompt)
+        self.assertLess(merged_prompt.index("[memo:"), merged_prompt.rindex("あ、案1がいいね！"))
         self.assertNotIn("案1は熱海温泉プランです。", merged_prompt)
 
         # 2) Verify B6 scorer accepts seamless STEER with pushback and rejects hallucinated continuation
@@ -676,7 +797,8 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         )
         sc_pass = score_case(b6_spec, rec_pass)
         self.assertTrue(sc_pass.passed, f"Expected B6 seamless STEER pushback to PASS, got: {sc_pass.failures}")
-        self.assertEqual(sc_pass.metrics["ttfa_ms"], 0.0)
+        self.assertIsNone(sc_pass.metrics["ttfa_ms"])
+        self.assertEqual(sc_pass.metrics["ttfa_kind"], "continuation")
 
         rec_hallucinated = CaseRunRecord(
             case_id="B6",

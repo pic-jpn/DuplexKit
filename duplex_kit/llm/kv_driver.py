@@ -1474,6 +1474,54 @@ class DirectCtypesKVDriver(BaseKVDriver):
             self.model = None
 
 
+class Qwen35TextKV:
+    """Rebuild recurrent state on suffix removal, independently per sequence."""
+
+    # Native text_sync decodes internally, bypassing the token history below.
+    _ensure_py_text_states = BaseKVDriver._ensure_py_text_states
+    text_begin = BaseKVDriver.text_begin
+    text_sync = BaseKVDriver.text_sync
+    text_end = BaseKVDriver.text_end
+
+    def __init__(self, driver: BaseKVDriver):
+        self._driver = driver
+        self._history: Dict[int, List[int]] = {}
+
+    def __getattr__(self, name):
+        return getattr(self._driver, name)
+
+    def capabilities(self):
+        from dataclasses import replace
+        caps = self._driver.capabilities()
+        return replace(caps, supports_partial_rollback=True, driver_name=caps.driver_name + "+replay")
+
+    def memory_clear(self):
+        self._driver.memory_clear()
+        self._history.clear()
+        self._ensure_py_text_states().clear()
+
+    def decode_tokens(self, tokens, start_pos, seq_id, need_last_logit=False):
+        history = self._history.setdefault(seq_id, [])
+        if start_pos != len(history):
+            raise RuntimeError(f"Sequence {seq_id}: expected position {len(history)}, got {start_pos}")
+        pos = self._driver.decode_tokens(tokens, start_pos, seq_id, need_last_logit)
+        history.extend(tokens)
+        return pos
+
+    def seq_rm(self, seq_id, p0, p1):
+        history = self._history.setdefault(seq_id, [])
+        if p1 != -1 or not 0 <= p0 <= len(history):
+            raise ValueError(f"Invalid suffix removal: {seq_id=} {p0=} {p1=}")
+        if p0 == len(history):
+            return True
+        if not self._driver.seq_rm(seq_id, 0, -1):
+            raise RuntimeError(f"Cannot reset sequence {seq_id}")
+        del history[p0:]
+        if history:
+            self._driver.decode_tokens(history, 0, seq_id, False)
+        return True
+
+
 def create_kv_driver(
     model_path: str,
     mmproj_path: str,
@@ -1491,7 +1539,7 @@ def create_kv_driver(
     if prefer_c_shim:
         found_shim = find_c_shim_library(llama_dir=llama_dir, shim_path=shim_path)
         if found_shim:
-            return CShimKVDriver(
+            driver = CShimKVDriver(
                 shim_path=found_shim,
                 model_path=model_path,
                 mmproj_path=mmproj_path,
@@ -1503,6 +1551,11 @@ def create_kv_driver(
                 swa_full=swa_full,
                 verbose=verbose,
             )
+
+            caps = driver.capabilities()
+            if caps.architecture == "qwen35" and not mmproj_path:
+                return Qwen35TextKV(driver)
+            return driver
 
     return DirectCtypesKVDriver(
         model_path=model_path,

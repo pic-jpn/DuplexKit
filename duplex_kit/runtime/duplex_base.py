@@ -11,6 +11,7 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
+from ..audio.tts_timing import ClauseTiming
 from ..config import DuplexKitConfig
 from ..llm.clause_parser import LLMStreamEvent, SpeechStyleDirective, strip_thinking_blocks
 from ..tts.zero_shot_tts import (
@@ -172,6 +173,7 @@ class FrameStepResult:
     user_asr_partial: Optional[str] = None
     ai_style_directive: Optional[SpeechStyleDirective] = None
     thought_board: Optional[Dict[str, Any]] = None
+    tts_timing: Optional[ClauseTiming] = None
 
 
 class BaseDuplexEngine:
@@ -491,7 +493,7 @@ class BaseDuplexEngine:
             barge_in_triggered = True
             with session.state_lock:
                 session.generation_epoch += 1
-            fade_frame, _ = session.vocal_buffer.clear_and_barge_in_fade()
+            fade_frame, _ = session.vocal_buffer.interrupt_barge_in()
             return FrameStepResult(
                 frame_index=frame_idx,
                 ai_pcm_frame=fade_frame,

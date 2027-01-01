@@ -58,7 +58,7 @@ committed_think_tokens = 128
 # OpenAI-compatible transcription endpoint (speech.cpp default)
 endpoint_url = "http://127.0.0.1:7860/v1/audio/transcriptions"
 # Model name (empty = auto-route to the recognition model loaded on speech.cpp)
-model = "nemotron-3.5-asr-streaming-0.6b-ja-dialogue"
+model = "cohere-transcribe-2.0-nano"
 language = "ja"
 timeout_sec = 10.0
 

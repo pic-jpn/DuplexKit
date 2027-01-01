@@ -26,7 +26,7 @@ DuplexKit separates Speech I/O (`speech.cpp`), the OpenAI-compatible API Server 
         │  OpenAI-compatible /v1/audio/transcriptions & /v1/audio/speech
         ▼
 [speech.cpp Server]                  (:7860 — external speech backend)
-  ├── ASR : nemotron-3.5-asr-streaming-0.6b-ja-dialogue
+  ├── ASR : cohere-transcribe-2.0-nano
   └── TTS : irodori-tts-v5-pdd2 (+ w384-48k zero-shot voice cloning)
 ```
 
