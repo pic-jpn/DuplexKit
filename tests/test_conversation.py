@@ -6,6 +6,13 @@ from duplex_kit.runtime.duplex_engine import StreamingKVDuplexEngine, _Streaming
 
 
 class ConversationTests(unittest.TestCase):
+    def test_preference_direction(self):
+        from duplex_kit.llm.listener import preference_intent
+        self.assertEqual(preference_intent("箱根がいいね。そこを詳しく教えて"), "select")
+        self.assertEqual(preference_intent("箱根はいまいちだな"), "reject")
+        self.assertEqual(preference_intent("箱根じゃなくて鎌倉がいいね"), "switch")
+        self.assertEqual(preference_intent("うんうん、なるほど"), "")
+
     def test_revision_and_source_change(self):
         state = ConversationState()
         source = (False, 2)

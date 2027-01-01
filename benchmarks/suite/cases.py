@@ -7,7 +7,7 @@ from the female AI assistant voice.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import io
 import json
@@ -48,6 +48,7 @@ class TurnStep:
     delay_sec: float = 0.6
     wait_for_ai_transcript_regex: str = ""
     topics: Tuple[str, ...] = ()
+    preference: Literal["select", "reject", "switch"] = "select"
     reject_if_heard: str = ""
     max_wait_ai_sec: float = 10.0
     segments: Tuple[UtteranceSegment, ...] = ()
@@ -532,7 +533,23 @@ LISTENER_CASES = (
     ),
 )
 
-CASES_BY_ID: Dict[str, CaseSpec] = {c.case_id: c for c in (*ALL_CASES, *LISTENER_CASES)}
+def alternative_topic(step: TurnStep, topic: str) -> str:
+    return step.topics[(step.topics.index(topic) + 1) % len(step.topics)]
+
+
+# Opt-in B5 variants keep the standard 15-case run comparable.
+_B5 = next(c for c in ALL_CASES if c.case_id == "B5")
+PREFERENCE_CASES = tuple(
+    replace(_B5, case_id=cid, title=title, description=title, steps=(
+        _B5.steps[0], replace(_B5.steps[1], label=mode, preference=mode,
+                              segments=(UtteranceSegment(text),))))
+    for cid, mode, title, text in (
+        ("B5N", "reject", "候補への否定だけを伝える", "うーん、{topic}はいまいちだな。"),
+        ("B5R", "reject", "紹介中の候補を断って別案を求める", "うーん、{topic}はいまいちだな。ほかの候補を教えて。"),
+        ("B5S", "switch", "紹介中の候補から別の候補を指定する", "あ、{topic}じゃなくて、{alternative}の方がいいな。そっちを詳しく教えて。"),
+    )
+)
+CASES_BY_ID: Dict[str, CaseSpec] = {c.case_id: c for c in (*ALL_CASES, *LISTENER_CASES, *PREFERENCE_CASES)}
 
 
 # ---------------------------------------------------------------------------

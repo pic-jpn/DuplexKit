@@ -60,9 +60,25 @@ def unpresented_choice(reaction, heard):
     return all(number(item) != number(choice) for item in _OPTION.finditer(spoken))
 
 
+def preference_intent(text: str) -> str:
+    """Route explicit preference reactions; the model writes the response."""
+    if re.search(r"代わりに|じゃなく|ではなく|の(?:方|ほう)が(?:いい|良)|に変え|にしよう", text):
+        return "switch"
+    if re.search(r"いまいち|イマイチ|今ひとつ|微妙|ピンとこな|(?:他|ほか|別)の(?:案|候補|場所)|あまり好きじゃ", text):
+        return "reject"
+    if re.search(r"[がは](?:いい|良い)(?:ね|な|です)|にします|に決め|そこを詳しく", text):
+        return "select"
+    return ""
+
+
+def requests_brief_reply(text: str) -> bool:
+    return bool(re.search(r"(?:一言|ひと言|ひとこと|一文)で(?:まとめ|お願い|言って|教えて|[。！!？?]|$)|(?:もっと|もう少し)短く", text))
+
+
 def reaction_context(onset, spoken, request):
     return (f"元の依頼「{request or ''}」。相手が話し始める前に聞いた内容「{onset[-240:] or 'なし'}」。"
             f"現在の再生済み末尾「{spoken[-80:] or 'なし'}」。"
             "選択の対象は相手が話し始める前の内容だけで判定する。依頼に含まれる番号や、"
             "予告・前置き・発話予定は紹介済みに数えない。選択後はその候補だけを説明する。"
+            "名指しで詳細を求められたら、話し途中の文を結んでから、選ばれた名前を具体例に織り込む。"
             "横質問には短く答えて元の説明に戻る。新しい要望を優先する。")

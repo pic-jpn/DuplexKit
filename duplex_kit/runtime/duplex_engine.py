@@ -36,7 +36,10 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe
-from duplex_kit.llm.listener import parse_listener_output, reaction_context, response_memo, unpresented_choice
+from duplex_kit.llm.listener import (
+    parse_listener_output, preference_intent, reaction_context, requests_brief_reply,
+    response_memo, unpresented_choice,
+)
 from duplex_kit.runtime.conversation import ConversationState
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
@@ -1886,7 +1889,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         emit_pending_event: bool = True,
     ) -> Tuple[Optional[torch.Tensor], str]:
         """
-        Cleanly stop AI speech (5ms fade-out + discard remaining buffer) and hand off all
+        Cleanly stop AI speech (60ms fade-out + discard remaining buffer) and hand off all
         accumulated user overlap audio seamlessly into the main listening turn (seq_id=0).
         Must be called while holding `session.state_lock`.
         """
@@ -2180,10 +2183,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             session.generation_epoch += 1
                             steer_epoch = session.generation_epoch
                             st.speak_in_flight = True
-                            drop_cur = bool(
-                                session.vocal_buffer.is_held
-                                or session.vocal_buffer.buffered_turn_seconds > 4.5
-                            )
+                            # Queue depth includes future sentences. Only the
+                            # time left in the audible clause matters for STEER.
+                            drop_cur = session.vocal_buffer.is_held
                             if reaction_text and hasattr(self.kv_client, "turn_reaction_bridge"):
                                 Thread(target=self.kv_client.overlap_end, daemon=True).start()
                                 self._launch_kv_planner_reaction_merge(
@@ -2198,8 +2200,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         else:
                             # 反応を聞き終える間はソフトダッキングで現在の文節を滑らかに言い切らせ、単語途中切れを防ぐ
                             session.vocal_buffer.set_provisional_duck(True, duck_gain=self.overlap_duck_gain)
-                            if st.overlap_voiced_frames >= 28:
-                                session.vocal_buffer.set_hold(True)
+                            session.vocal_buffer.pause_after_current_clause()
 
                     if st.overlap_active and st.stop_probe.pending:
                         session.vocal_buffer.set_provisional_duck(True, duck_gain=0.20)
@@ -2249,17 +2250,20 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             session.vocal_buffer.set_provisional_duck(False)
             pb_status = session.vocal_buffer.get_playback_status()
             played_at_merge = str(pb_status.get("spoken_text") or "")
+            onset_clean = (played_at_merge if onset_spoken is None else onset_spoken).strip()
+            premature = unpresented_choice(user_reaction, onset_clean)
+            preference = "" if premature or requests_brief_reply(user_reaction) else preference_intent(user_reaction)
             planned_before = session.current_planned_assistant_text
-            if drop_current_clause or session.vocal_buffer.is_held:
-                _, committed_spoken = session.vocal_buffer.interrupt_barge_in()
+            if preference or drop_current_clause or session.vocal_buffer.is_held:
+                committed_spoken = session.vocal_buffer.interrupt_steer()
                 discarded_remaining = str(pb_status.get("unplayed_text") or "")
             else:
                 session.vocal_buffer.set_hold(False)
                 committed_spoken, rem_cur_frames = session.vocal_buffer.truncate_after_current_clause()
-                # Safety cap: if the current clause still has > 18 frames (~1.44s) left, fade out now
-                # so the user does not wait > 1.5s before hearing their steering acknowledged.
-                if rem_cur_frames > 18:
-                    _, committed_spoken = session.vocal_buffer.interrupt_barge_in()
+                # Generate the reply while a short phrase finishes. Explicit
+                # stop requests use YIELD and never wait for this boundary.
+                if rem_cur_frames * self.frame_duration_sec > 2.4:
+                    committed_spoken = session.vocal_buffer.interrupt_steer()
                     discarded_remaining = str(pb_status.get("unplayed_text") or "")
                 else:
                     discarded_remaining = (played_at_merge + pb_status["unplayed_text"]).removeprefix(committed_spoken)
@@ -2286,23 +2290,27 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     return
 
                 st_merge = self._get_kv_state(session)
-                onset_clean = (played_at_merge if onset_spoken is None else onset_spoken).strip()
                 request = st_merge.original_request
                 if not request and st_merge.original_request_pcm and self._sb_asr is not None:
                     request = self._sb_asr.transcribe_pcm_f32(st_merge.original_request_pcm, 16000)
                 immediate_directive = reaction_context(onset_clean, played_at_merge, request)
+                if preference in ("switch", "reject"):
+                    immediate_directive = (
+                        f"元の依頼「{request}」。直前に紹介していた候補の説明は終了。"
+                        "相手が別の候補を指定したら、その候補だけを具体的に説明する。"
+                        "指定がなければ元の候補から未紹介の別案を一つ提案する。"
+                    )
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch:
                         return
                     session.current_planned_assistant_text = committed_spoken
                     st_merge.active_reaction_directive = immediate_directive
 
-                # Phase 1: Optional 1-clause reaction bridge on Talker (seq_id=0) + seq_rm rollback.
-                # Controlled independently by `enable_reaction_bridge` (NOT `enable_listening_backchannel`);
-                # when skipped, Phase 2 (`turn_plan_continue_stream`) performs the seq_rm rollback directly.
-                if unpresented_choice(user_reaction, onset_clean):
+                # Explicit preferences need a response even when general bridges are off.
+                # When skipped, turn_plan_continue_stream rolls back the unplayed draft.
+                if premature:
                     bres = {"ok": True, "text": "その案はこれから紹介しますね。", "style": "natural"}
-                elif self.enable_reaction_bridge:
+                elif preference or (self.enable_reaction_bridge and not requests_brief_reply(user_reaction)):
                     bres = self.kv_client.turn_reaction_bridge(
                         spoken_text=committed_spoken,
                         user_reaction=user_reaction,
@@ -2513,7 +2521,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             def _apply_steer_cut() -> str:
                 session.vocal_buffer.set_provisional_duck(False)
                 if drop_current_clause or session.vocal_buffer.is_held:
-                    _, spoken = session.vocal_buffer.interrupt_barge_in()
+                    spoken = session.vocal_buffer.interrupt_steer()
                     return spoken
                 session.vocal_buffer.set_hold(False)
                 committed, _ = session.vocal_buffer.truncate_after_current_clause()
@@ -3027,7 +3035,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             st.last_asr_text = ""
                             Thread(target=self.kv_client.turn_cancel, daemon=True).start()
 
-        # Pop 80ms audio frame from vocal cord buffer (or return 5ms fade-out frame on YIELD)
+        # Pop 80ms audio frame from vocal cord buffer (or return 60ms fade-out frame on YIELD)
         if barge_in_triggered and fade_frame_override is not None:
             return NativeFrameStepResult(
                 frame_index=frame_idx,

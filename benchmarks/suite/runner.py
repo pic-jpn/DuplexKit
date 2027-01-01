@@ -22,6 +22,7 @@ import numpy as np
 
 from .cases import (
     ALL_CASES,
+    alternative_topic,
     CASES_BY_ID,
     DEFAULT_TTS_URL,
     WIRE_SR,
@@ -48,7 +49,8 @@ def reaction_variants(step: TurnStep) -> dict[str, TurnStep]:
         return {"": step}
     return {
         topic: replace(step, segments=tuple(
-            replace(seg, text=seg.text.format(topic=topic)) for seg in step.segments
+            replace(seg, text=seg.text.format(topic=topic, alternative=alternative_topic(step, topic)))
+            for seg in step.segments
         ))
         for topic in step.topics
     }

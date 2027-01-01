@@ -47,11 +47,11 @@ class FullDuplexProcessor extends AudioWorkletProcessor {
       } else if (data.type === "set_gain") {
         this.outputGain = Number(data.gain) || 0;
       } else if (data.type === "clear_playback") {
-        // Smooth 5ms cosine fade-out instead of hard zero reset to avoid speaker click
-        const fadeLen = Math.min(this.outAvailable, Math.ceil(sampleRate * 0.005));
+        // Fade at the actual playback cursor, ahead of any buffered server tail.
+        const fadeLen = this.isDraining ? Math.min(this.outAvailable, Math.ceil(sampleRate * 0.060)) : 0;
         for (let i = 0; i < fadeLen; i++) {
           const idx = (this.outReadPos + i) % this.outRingSize;
-          this.outRing[idx] *= Math.cos((Math.PI * 0.5 * i) / Math.max(1, fadeLen));
+          this.outRing[idx] *= 0.5 * (1 + Math.cos(Math.PI * i / Math.max(1, fadeLen - 1)));
         }
         this.outWritePos = (this.outReadPos + fadeLen) % this.outRingSize;
         this.outAvailable = fadeLen;

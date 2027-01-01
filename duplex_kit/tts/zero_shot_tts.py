@@ -473,7 +473,7 @@ class HTTPZeroShotTTSBackend(BaseZeroShotTTSBackend):
             else:
                 break
 
-        # 自然な語尾余韻 40ms を残してカットし、先頭 8ms フェードイン + 末尾 15ms コサインフェードアウト
+        # 自然な語尾余韻 40ms を残してカットし、先頭 8ms フェードイン + 末尾 160ms コサインフェードアウト
         end_sample = min(wav.numel(), (last_idx + 1) * frame + int(0.040 * sample_rate))
         if end_sample < int(0.18 * sample_rate):
             return wav_3d
@@ -1007,7 +1007,7 @@ class StreamingVocalCordBuffer:
     文節チャンク波形を受け取り、以下の全二重声帯機能を提供する 80ms フレームストリーマ:
     1. 文節チャンク境界での 10ms ハニングクロスフェード結合 (クリックノイズ防止)
     2. 各 80ms フレームと発声文字位置の厳密な対応付け (`spoken_text_so_far`)
-    3. ユーザー割り込み (Barge-in) 時の 5ms コサインフェードアウト即時停止 ＋ 未再生テキスト破棄
+    3. ユーザー割り込み (Barge-in) 時の 60ms コサインフェードアウト即時停止 ＋ 未再生テキスト破棄
     """
 
     def __init__(self, config: DuplexKitConfig):
@@ -1022,13 +1022,15 @@ class StreamingVocalCordBuffer:
         self._cf_fade_in = (
             torch.linspace(0.0, 1.0, steps=self.crossfade_samples) if self.crossfade_samples > 0 else torch.empty(0)
         )
-        barge_fade_len = min(120, self.samples_per_frame)  # 5ms fade-out
-        self._barge_fade_curve = torch.cos(torch.linspace(0.0, math.pi * 0.5, steps=barge_fade_len))
+        barge_fade_len = min(round(config.sample_rate * 0.060), self.samples_per_frame)
+        self._barge_fade_curve = 0.5 * (1 + torch.cos(torch.linspace(0, math.pi, barge_fade_len)))
         self.reset()
 
     def reset(self) -> None:
         with self._lock:
             self.frame_queue: Deque[QueuedAudioFrame] = deque()
+            self._steer_fade: Optional[torch.Tensor] = None
+            self._pause_at_boundary = False
             self.popped_timing: Optional[ClauseTiming] = None
             self.tail_overlap: Optional[torch.Tensor] = None
             self._stream_residual: torch.Tensor = torch.empty(0, dtype=torch.float32)
@@ -1053,6 +1055,7 @@ class StreamingVocalCordBuffer:
             self._stream_residual = torch.empty(0, dtype=torch.float32)
             self._pending_stream_text = ""
             self.spoken_assistant_text = ""
+            self._pause_at_boundary = False
             self.last_interrupted_text = None
             self._clause_playback = {}
             self._provisional_duck_target = 1.0
@@ -1061,10 +1064,16 @@ class StreamingVocalCordBuffer:
             self._hold_just_entered = False
             self._hold_just_resumed = False
 
+    def pause_after_current_clause(self) -> None:
+        """Keep queued clauses reversible while waiting for the final STEER decision."""
+        with self._lock:
+            self._pause_at_boundary = True
+
     def set_hold(self, active: bool) -> None:
         """非破壊一時停止 (HOLD): キューを破棄せず再生を一時停止/再開する."""
         with self._lock:
             new_state = bool(active)
+            self._pause_at_boundary = False
             if new_state == self._hold_active:
                 return
             self._hold_active = new_state
@@ -1157,6 +1166,14 @@ class StreamingVocalCordBuffer:
             kept: List[QueuedAudioFrame] = [
                 f for f in self.frame_queue if (not f.is_backchannel and f.clause_id == cur_cid)
             ]
+            # Do not start the next option just because it is at the queue head.
+            if not self._clause_playback.get(cur_cid, {}).get("played_frames"):
+                kept.clear()
+            if kept:
+                # A streamed clause may end without the usual TTS pause.
+                tail = kept[-1].pcm_1d.clone()
+                tail[-self._barge_fade_curve.numel():] *= self._barge_fade_curve
+                kept[-1].pcm_1d = tail
             self.frame_queue = deque(kept)
             self.tail_overlap = None
             self._stream_residual = torch.empty(0, dtype=torch.float32)
@@ -1493,6 +1510,9 @@ class StreamingVocalCordBuffer:
         """
         with self._lock:
             self.popped_timing = None
+            if self._steer_fade is not None:
+                fade, self._steer_fade = self._steer_fade, None
+                return fade, "", False, False
             if not self.frame_queue:
                 self._provisional_duck_target = 1.0
                 self._provisional_duck_current = 1.0
@@ -1500,6 +1520,16 @@ class StreamingVocalCordBuffer:
                 self._hold_just_entered = False
                 self._hold_just_resumed = False
                 return self._silent_frame, "", True, False
+
+            if self._pause_at_boundary and not self.frame_queue[0].is_backchannel:
+                head = self.frame_queue[0]
+                if not self._clause_playback[head.clause_id]["played_frames"]:
+                    self._pause_at_boundary = False
+                    self._hold_active = True
+                    self._hold_just_entered = False
+                elif len(self.frame_queue) == 1 or self.frame_queue[1].clause_id != head.clause_id:
+                    head.pcm_1d = head.pcm_1d.clone()
+                    head.pcm_1d[-self._barge_fade_curve.numel():] *= self._barge_fade_curve
 
             if self._hold_active:
                 if self._hold_just_entered:
@@ -1550,16 +1580,27 @@ class StreamingVocalCordBuffer:
         is_muted = rms < 1e-4
         return pcm.view(1, 1, self.samples_per_frame), out_piece, is_muted, item.is_backchannel
 
+    def interrupt_steer(self) -> str:
+        """Play the cut on the next audio tick without yielding the turn."""
+        with self._lock:
+            fade, spoken = self.interrupt_barge_in()
+            if fade is not self._silent_frame:
+                self._steer_fade = fade
+            return spoken
+
     def interrupt_barge_in(self) -> Tuple[torch.Tensor, str]:
         """
         ユーザーの割り込み (Barge-in) 検知時に呼び出され、
-        1. 現在再生途中のフレームがあれば先頭 5ms (120サンプル) で滑らかにコサインフェードアウトした1フレームを返し、
+        1. 現在再生途中のフレームがあれば先頭 60ms で滑らかにコサインフェードアウトした1フレームを返し、
         2. 未再生の予約フレームキューをすべて即時破棄し、
         3. 実際に口に出し終えた時点までのテキスト (`spoken_assistant_text`) を返す.
         """
         with self._lock:
             fade_frame = self._silent_frame
-            if self.frame_queue:
+            self._steer_fade = None
+            self._pause_at_boundary = False
+            already_silent = self._hold_active and not self._hold_just_entered
+            if self.frame_queue and not already_silent:
                 head = self.frame_queue.popleft()
                 pcm = head.pcm_1d.clone() * self._provisional_duck_current
                 fade_len = min(self._barge_fade_curve.numel(), pcm.numel())

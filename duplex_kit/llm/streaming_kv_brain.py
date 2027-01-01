@@ -33,6 +33,7 @@ from duplex_kit.audio.prosody_lite import ProsodySnapshot, StreamingProsodyTrack
 from duplex_kit.audio.speech_cpp_asr import DEFAULT_SPEECH_CPP_ASR_ENDPOINT, SpeechCppASR
 from duplex_kit.config import DuplexKitConfig, REPO_ROOT, detect_active_model_preset
 from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, create_kv_driver
+from duplex_kit.llm.listener import preference_intent, requests_brief_reply
 from duplex_kit.llm.kv_profiles import (
     ModelKVProfile,
     ThoughtStreamFilter,
@@ -1546,8 +1547,8 @@ class StreamingKVBrain:
         if clean_bc:
             parts.append(f"返答の冒頭で繰り返さないこと。聴取中の自分の相槌:{'→'.join(clean_bc[-3:])}")
         memo_clean = (steer_memo or "").strip()
+        request = (self._feeder.last_text(self._seq_main) or "") if self.is_text_only else ""
         if self.is_text_only and self.profile.name == "gemma4":
-            request = self._feeder.last_text(self._seq_main) or ""
             if re.search(r"案\s*[1１一]から", request):
                 parts.append("番号付きの提案。最初の一文で提案の件数だけを予告し、次の文から案番号と内容を順に伝える。")
         if self._interrupt_replies_left and self._last_turn_interrupted_spoken is not None:
@@ -1556,10 +1557,35 @@ class StreamingKVBrain:
             heard = self._last_turn_interrupted_spoken[-320:] or "発話なし"
             memo_clean = (
                 f"中断された回答の再生記録「{heard}」。これ以降の予定は破棄済み。"
-                "停止を求められたら短く了承して終了。既に話した内容を尋ねられたら"
+                "停止だけを求められたら「わかりました。」の一言で終了。既に話した内容を尋ねられたら"
+                "説明の途中で停止しても、言い終えた名称は紹介済み。名前だけの質問には発話済みの名称だけを一文で答え、"
+                "中断状況には触れない。名称自体が途中なら推測で補わず、聞こえた地名だけを引用する。"
                 "再生記録にある内容だけを引用して答える。残りの紹介は再開を頼まれた時だけ。"
                 "別の質問には新しい依頼を優先する。"
             )
+            if requests_brief_reply(request):
+                memo_clean = "元の依頼への答えを短い一文で要約する。了承の言葉や前置きは省き、直接要点から話す。"
+            elif preference_intent(request) == "reject":
+                memo_clean = (
+                    f"中断した説明「{heard}」。相手の好みを短く受け止め、断られた候補は勧め直さない。"
+                    "新たな指定があればそれを優先し、なければ元の候補から別案を一つだけ具体的に提案する。"
+                )
+            elif preference_intent(request) == "select":
+                memo_clean = (
+                    f"中断した説明「{heard}」。選ばれた候補に共感する短いひと言から始めて、"
+                    "その候補だけを詳しく説明する。"
+                )
+            elif self._asks_for_names(request):
+                # A still-open quotation is evidence of a cut inside the
+                # quoted name. A later cut in its description is not.
+                tail = re.search(r"「([^「」]*)$|『([^『』]*)$", heard)
+                if tail:
+                    fragment = tail.group(1) or tail.group(2) or ""
+                    memo_clean = (
+                        f"再生記録：{heard}。最後の引用は途中で停止した。"
+                        f"言い終えた名称を挙げ、最後は『{fragment}』まで言いました、と一文で答える。"
+                        "断片を正式名として断定しない。未発話部分を補わない。"
+                    )
         if memo_clean and not memo_clean.upper().startswith("NONE"):
             if not memo_clean.startswith("[memo:"):
                 memo_clean = f"[memo: {memo_clean}]"
@@ -1573,6 +1599,10 @@ class StreamingKVBrain:
         if memo_clean:
             segments.append(f"\n{memo_clean}")
         return self.driver.tokenize("".join(segments), add_special=False, parse_special=False)
+
+    @staticmethod
+    def _asks_for_names(text: str) -> bool:
+        return bool(re.search(r"(?:名前|名称|地名)だけ|だけ[、。\s]*(?:名前|名称|地名)", text))
 
     def turn_think_bridge(
         self,
@@ -1965,6 +1995,8 @@ class StreamingKVBrain:
             self.pos0_ai_start = self.pos0
 
             note_toks = self._build_turn_close_note_tokens(clean_bc, steer_memo=steer_memo)
+            single_sentence = self._interrupt_replies_left > 0 and (
+                requests_brief_reply(user_turn_text) or self._asks_for_names(user_turn_text))
             self._prosody.reset_turn()
 
             tail_toks = [self.turn_tags["S"]] + self.close_bracket_quote_tokens
@@ -2063,6 +2095,9 @@ class StreamingKVBrain:
                         out_text = out_text.split("[memo", 1)[0]
                         should_stop = True
                     spoken_chunk, new_calls = tc_interceptor.feed(out_text)
+                    if single_sentence and (end := re.search(r"[。！？!?]", spoken_chunk)):
+                        spoken_chunk = spoken_chunk[:end.end()]
+                        should_stop = True
                     if spoken_chunk:
                         if first_tok_ms is None:
                             first_tok_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -2176,11 +2211,24 @@ class StreamingKVBrain:
                     f"{u_clean}\n"
                     f"[memo: 直前のAI発話で実際に声に出したのは「{spoken_fact}」まで（これ以降はまだ一切話していない）。"
                     f"{onset_note}"
+                    "直前が読点や助詞で終わったら、まず述語を補って自然に文を閉じる。主語を繰り返さない。"
                     "すでに口に出した内容への同調・選択・要望には、直前の具体的な対象名や相手の意図に即して"
                     "自然に受ける短い1文節（5〜14文字）を話す。"
                     "逆に、まだ一度も口に出していない案番号や具体名をユーザーが先に選んだ場合は、"
                     "まだ話していないことを軽くツッコミつつ案内する短い1文節を話す]"
                 )
+                intent = preference_intent(u_clean)
+                if intent:
+                    direction = {
+                        "select": "選ばれた候補の名前を入れ、相手の好みに共感する。魅力の説明は次の文に任せる。",
+                        "reject": "相手の気持ちを尊重して好みに合わないことを受け止める。その候補を褒めたり勧め直したりしない。",
+                        "switch": "相手が新しく希望した候補に触れて、変更を前向きに受け止める。元の候補には同調しない。",
+                    }[intent]
+                    bridge_prompt = (
+                        f"{u_clean}\n[memo: 相手が聞いた内容「{onset_clean}」。直前の説明は中断済み。"
+                        f"{direction} 相手の口調に合う自然な一言だけを句点まで話す。"
+                        "詳細や次の提案、質問はまだ話さない。]"
+                    )
                 pstr = (
                     self.profile.format_user_text_turn(bridge_prompt)
                     + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
@@ -2217,7 +2265,7 @@ class StreamingKVBrain:
                         joined = _BC_LEADING_TONE_RE.sub("", "".join(parts)).strip()
                         if len(joined) >= 4 and any(sep in out_text for sep in ("。", "！", "!", "？", "?")):
                             break
-                        if len(joined) >= 6 and "、" in out_text:
+                        if not intent and len(joined) >= 6 and "、" in out_text:
                             break
                         if len(joined) >= 34:
                             break
@@ -2316,19 +2364,34 @@ class StreamingKVBrain:
                 else ""
             )
             bridge_clean = (bridge_text or "").strip()
+            join_note = (
+                "直前の受け答えは発話済み。確認や予告を繰り返さず、すぐ具体的な内容に進む。"
+                if bridge_clean else
+                "割り込み開始時に未紹介の案を選ばれたら、「まだ紹介していませんよ」などと一度だけ伝えてから紹介する。"
+            )
+            # Condition decoding on the unfinished phrase without replaying
+            # its audio or counting it again in the generated transcript.
+            continuation_prefix = bridge_clean
+            if not bridge_clean and spoken_trim.endswith(("、", "，", ",")):
+                continuation_prefix = re.split(r"[。！？!?\n]", spoken_trim)[-1].strip()
+                join_note += f"「{spoken_trim}」に続く述語から始める。主語を言い直さず一文を完成させてから詳細に進む。"
+            brief = requests_brief_reply(u_clean)
+            if brief:
+                dir_clean = "直前の長い説明や列挙の予定は取り消し。"
+                join_note = "今の話の要点だけを短い一文で結ぶ。前置き、追加説明、次の候補、質問は禁止。"
             user_msg = (
                 f"[memo: {spoken_ground}{dir_clean}\n"
-                "割り込み開始時に未紹介の案を選ばれたら、まず「その案はまだ紹介していませんよ！」などと一度だけ伝えてから紹介する。"
                 "伏せ字を使わず、方針や思考は口にしない。]\n"
                 f"{u_clean}\n"
-                "（「はい」「承知しました」などの前置きは禁止。話し途中なら直前の言葉から自然につなぐ。横質問なら一言で答えて元の依頼の続きまで、変更なら新しい指定の長さで結論だけを話す。）"
+                "（「はい」「承知しました」などの前置きは禁止。話し途中なら直前の言葉から自然につなぐ。横質問なら一言で答えて元の依頼の続きまで、変更なら新しい指定の長さで結論だけを話す。"
+                f"{join_note}）"
             )
 
             pstr = (
                 self.profile.format_user_text_turn(user_msg)
                 + f"{self.profile.assistant_prefix}{self.profile.thought_suppress_prefix}"
                 + f"{self.profile.probe_open_bracket}{s_tag_char}{self.profile.probe_close_bracket}{self.profile.quote_open}"
-                + bridge_clean
+                + continuation_prefix
             )
             toks = self.driver.tokenize(pstr, add_special=False, parse_special=True)
             if self._remaining_seq0() < len(toks) + len(self.turn_end_tokens) + 24:
@@ -2372,6 +2435,9 @@ class StreamingKVBrain:
                     next_tid = self.driver.sample_next(temperature=temp, top_k=top_k)
 
                 out_text, should_stop = filt.feed(piece)
+                if brief and (end := re.search(r"[。！？!?]", out_text)):
+                    out_text = out_text[:end.end()]
+                    should_stop = True
                 if out_text:
                     if "[memo" in out_text:
                         out_text = out_text.split("[memo", 1)[0]
@@ -3253,6 +3319,7 @@ class StreamingKVBrain:
             )
             overlap += (
                 "\n単なる賛同は[C]。番号や名前を指定した選択は、短い感想の形でも[T]。"
+                "紹介中の候補への不満、別案の希望、別の候補への変更も[T]。"
                 "音声認識で表記が崩れていても、発話済みと発話予定を区別する。"
                 "未紹介の候補を選ばれた場合は[T]で、これから紹介することを最初に伝える。"
             )

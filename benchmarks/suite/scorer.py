@@ -10,7 +10,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .cases import CaseSpec
+from .cases import CaseSpec, alternative_topic
+
+# Only landmarks that distinguish the three destinations in the selection task.
+_DESTINATION_CUES = {
+    "箱根": ("強羅", "宮ノ下", "芦ノ湖", "大涌谷", "彫刻の森美術館", "仙石原"),
+    "鎌倉": ("鶴岡八幡宮", "小町通り", "長谷寺", "由比ヶ浜", "高徳院", "北鎌倉"),
+    "日光": ("東照宮", "華厳の滝", "中禅寺湖", "戦場ヶ原", "二荒山神社"),
+}
 
 
 @dataclass
@@ -185,10 +192,22 @@ def score_case(spec: CaseSpec, rec: CaseRunRecord) -> CaseScore:
     for step in overlap_steps:
         if step.topic:
             after = "".join(t for at, t in rec.spoken_parts if at > step.end_sec)
-            others = set(spec.steps[step.step_index].topics) - {step.topic}
-            checks["selected_topic"] = step.topic in after and not any(t in after for t in others)
+            evidence = {}
+            for place in spec.steps[step.step_index].topics:
+                matches = [cue for cue in (place, *_DESTINATION_CUES.get(place, ())) if cue in after]
+                if matches:
+                    evidence[place] = matches
+            metrics["selection_evidence"] = evidence
+            scenario = spec.steps[step.step_index]
+            expected = {step.topic}
+            if scenario.preference == "switch":
+                expected = {alternative_topic(scenario, step.topic)}
+            elif scenario.preference == "reject":
+                expected = set(scenario.topics) - {step.topic}
+            metrics["expected_topics"] = sorted(expected)
+            checks["selected_topic"] = len(evidence) == 1 and set(evidence) <= expected
             if not checks["selected_topic"]:
-                failures.append(f"Expected focus on {step.topic} after selection, heard {after!r}")
+                failures.append(f"Expected one of {sorted(expected)} after reaction, heard {after!r}")
 
     # 4. Backchannel metrics (Count, Diversity, Pause Alignment)
     bc_texts = [t for _, t in rec.ai_backchannels]

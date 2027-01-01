@@ -59,6 +59,32 @@ class SuiteTests(unittest.TestCase):
         rec.spoken_parts[-1] = (7, "次は日光です")
         self.assertFalse(score_case(CASES_BY_ID["B5"], rec).passed)
 
+    def test_selection_requires_specific_evidence_after_choice(self):
+        rec = record("B5")
+        for place, detail in [("箱根", "強羅や宮ノ下"), ("鎌倉", "鶴岡八幡宮"), ("日光", "中禅寺湖")]:
+            rec.steps[1].topic = place
+            for answer, expected in [(detail, True), ("おすすめですよ。", False),
+                                     ("", False), (detail + "次は小町通りと東照宮", False)]:
+                with self.subTest(place=place, answer=answer):
+                    rec.spoken_parts = [(3, place + "です。"), (7, answer)]
+                    rec.ai_responses = [AIResponseRecord(2.5, 10, place + "です。" + answer)]
+                    self.assertEqual(score_case(CASES_BY_ID["B5"], rec).passed, expected)
+
+    def test_rejection_and_switch_follow_the_first_spoken_destination(self):
+        for cid in ("B5N", "B5R", "B5S"):
+            step = CASES_BY_ID[cid].steps[1]
+            for place, alternative in (("箱根", "鎌倉"), ("鎌倉", "日光"), ("日光", "箱根")):
+                user = reaction_variants(step)[place].segments[0].text
+                self.assertIn(place, user)
+                self.assertEqual(alternative in user, cid == "B5S")
+                rec = record(cid)
+                rec.steps[1].topic = place
+                for target in step.topics:
+                    rec.spoken_parts = [(3, place), (7, target)]
+                    rec.ai_responses = [AIResponseRecord(2.5, 10, place + target)]
+                    expected = target == alternative if cid == "B5S" else target != place
+                    self.assertEqual(score_case(CASES_BY_ID[cid], rec).passed, expected)
+
     def test_unmet_trigger(self):
         rec = record("B4")
         rec.steps.pop()
