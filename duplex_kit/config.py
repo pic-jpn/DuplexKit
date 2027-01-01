@@ -648,8 +648,27 @@ def apply_runtime_config_updates(cfg: DuplexKitConfig, updates: Dict[str, Any]) 
 
 
 # ---------------------------------------------------------------------------
-# Recommended Model Presets (Gemma 4 12B Q4_K_M / Gemma 4 E4B Q4_K_M TextKV & Audio KV)
+# Recommended model presets
 # ---------------------------------------------------------------------------
+_TEXT_KV_VALUES = {
+    "llm.temperature": 0.4,
+    "llm.max_new_tokens": 640,
+    "thinker.enabled": True,
+    "thinker.enable_thinking": True,
+    "thinker.provisional_think_tokens": 72,
+    "thinker.committed_think_tokens": 128,
+    "duplex.turn_eagerness": "medium",
+    "duplex.speak_prob_threshold": 0.75,
+    "duplex.speak_prob_paused_threshold": 0.52,
+    "duplex.overlap_int_threshold": 0.6,
+    "duplex.lookahead_throttle_sec": 3.5,
+    "duplex.bc_cooldown_frames": 25,
+    "duplex.tts_max_clause_chars": 44,
+    "duplex.barge_in_provisional_duck_gain": 0.55,
+    "prompts.foreground_system": "prompts/foreground_system.txt",
+    "prompts.thinker_system": "prompts/thinker_system.txt",
+}
+
 MODEL_PRESETS: List[Dict[str, Any]] = [
     {
         "id": "gemma4_12b_q4",
@@ -658,24 +677,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "model_filename": "gemma-4-12b-it-Q4_K_M.gguf",
         "mmproj_filename": "",
         "input_mode": "text_only",
-        "values": {
-            "llm.temperature": 0.4,
-            "llm.max_new_tokens": 640,
-            "thinker.enabled": True,
-            "thinker.enable_thinking": True,
-            "thinker.provisional_think_tokens": 72,
-            "thinker.committed_think_tokens": 128,
-            "duplex.turn_eagerness": "medium",
-            "duplex.speak_prob_threshold": 0.75,
-            "duplex.speak_prob_paused_threshold": 0.52,
-            "duplex.overlap_int_threshold": 0.6,
-            "duplex.lookahead_throttle_sec": 3.5,
-            "duplex.bc_cooldown_frames": 25,
-            "duplex.tts_max_clause_chars": 44,
-            "duplex.barge_in_provisional_duck_gain": 0.55,
-            "prompts.foreground_system": "prompts/foreground_system.txt",
-            "prompts.thinker_system": "prompts/thinker_system.txt",
-        },
+        "values": dict(_TEXT_KV_VALUES),
     },
     {
         "id": "gemma4_e4b_q4",
@@ -732,7 +734,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
 ]
 
 
-def _resolve_preset_model_path(filename: str) -> Path:
+def _resolve_preset_model_path(filename: str, preset: Dict[str, Any]) -> Path:
     return _default_data_dir() / "models" / filename
 
 
@@ -740,9 +742,9 @@ def get_model_presets_info(cfg: DuplexKitConfig) -> List[Dict[str, Any]]:
     """Return all recommended model presets with local availability."""
     out: List[Dict[str, Any]] = []
     for preset in MODEL_PRESETS:
-        p = _resolve_preset_model_path(preset["model_filename"])
+        p = _resolve_preset_model_path(preset["model_filename"], preset)
         mm_fname = str(preset.get("mmproj_filename") or "")
-        mm_path = _resolve_preset_model_path(mm_fname) if mm_fname else None
+        mm_path = _resolve_preset_model_path(mm_fname, preset) if mm_fname else None
         avail = p.is_file() and (mm_path is None or mm_path.is_file())
         out.append(
             {
@@ -785,7 +787,7 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
         valid = [p["id"] for p in MODEL_PRESETS]
         raise ValueError(f"Unknown model preset {preset_id!r}; expected one of {valid}")
 
-    model_path = _resolve_preset_model_path(target["model_filename"])
+    model_path = _resolve_preset_model_path(target["model_filename"], target)
     if not cfg.mock and not model_path.is_file():
         raise FileNotFoundError(
             f"Model file for preset '{preset_id}' not found: {model_path}"
@@ -794,7 +796,7 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
     mm_fname = str(target.get("mmproj_filename") or "")
     mm_path_str = ""
     if mm_fname:
-        mm_path = _resolve_preset_model_path(mm_fname)
+        mm_path = _resolve_preset_model_path(mm_fname, target)
         if not cfg.mock and not mm_path.is_file():
             raise FileNotFoundError(
                 f"mmproj file for preset '{preset_id}' not found: {mm_path}"

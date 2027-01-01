@@ -128,6 +128,36 @@ class FrameTurnTests(unittest.TestCase):
         self.engine._launch_kv_speak_stream.assert_called_once()
 
 
+class Gemma12TextTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = TurnPolicy(gemma12_text=True)
+        self.pause = TurnProbeInput(
+            p_w=.66, p_b=.08, p_s=.26, p_i=0, vap_p_now=.75, vap_p_fut=.59,
+            vap_ready=True, voiced_frames=31, silence_frames=11, turn_age_frames=48,
+            has_asr_text=True, has_fresh_bc_segment=False, bc_count=0,
+            frames_since_last_bc=100,
+        )
+
+    def test_stalled_semantics_require_acoustic_shift(self):
+        decide = self.policy.decide_listening_turn
+        self.assertEqual(decide(self.pause, "medium").reason, "text_acoustic_handover")
+        for changes in (dict(vap_ready=False), dict(vap_p_fut=.3), dict(silence_frames=7),
+                        dict(has_asr_text=False), dict(p_i=.9), dict(voiced_frames=100)):
+            self.assertEqual(decide(replace(self.pause, **changes), "medium").action, "WAIT")
+        self.assertEqual(TurnPolicy().decide_listening_turn(self.pause, "medium").action, "WAIT")
+
+    def test_incomplete_phrase_and_clear_question(self):
+        p = replace(self.pause, p_s=.99, p_w=.01, p_b=0, silence_frames=2, vap_p_fut=.66)
+        self.assertEqual(self.policy.decide_listening_turn(p, "medium").action, "WAIT")
+        self.assertEqual(self.policy.decide_listening_turn(replace(p, vap_p_fut=.85), "medium").action, "SPEAK")
+
+    def test_reading_pause_with_prefetched_answer(self):
+        p = replace(self.pause, p_s=1, p_w=0, p_b=0, voiced_frames=500, turn_age_frames=700,
+                    silence_frames=16, vap_p_fut=.85, first_clause_ready=True)
+        self.assertEqual(self.policy.decide_listening_turn(p, "medium").action, "WAIT")
+        self.assertEqual(self.policy.decide_listening_turn(replace(p, silence_frames=20), "medium").action, "SPEAK")
+
+
 class StreamingAudioTests(unittest.TestCase):
     def setUp(self):
         self.policy = TurnPolicy()
@@ -205,6 +235,19 @@ class StreamingAudioTests(unittest.TestCase):
                 engine._trigger_yield_and_handoff.assert_called_once_with(session, state, reason="YIELD")
             else:
                 engine._trigger_yield_and_handoff.assert_not_called()
+
+    def test_gemma12_skips_repeated_backchannel_before_synthesis(self):
+        engine = Mock(turn_policy=TurnPolicy(gemma12_text=True))
+        session = Mock(state_lock=Lock())
+        session.vocal_buffer.is_speaking = False
+        state = _StreamingKVState(turn_active=True, turn_bc_texts=["はい", "ええ"])
+        with patch("duplex_kit.runtime.duplex_engine.Thread") as thread:
+            StreamingKVDuplexEngine._launch_kv_backchannel(
+                engine, session, state, 1, pregenerated_text="ええ"
+            )
+            thread.call_args.kwargs["target"]()
+        engine._synthesize_backchannel_wav.assert_not_called()
+        self.assertFalse(state.bc_in_flight)
 
     def test_backchannel_rechecks_pause_before_enqueue(self):
         engine = Mock(vap_detector=None)

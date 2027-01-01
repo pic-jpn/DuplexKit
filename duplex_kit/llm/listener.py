@@ -1,5 +1,8 @@
 """Listener inference contract shared by the Thinker and audio runtime."""
 
+import re
+import unicodedata
+
 LISTENER_PROMPT = """あなたは話を聞きながら短く声を返す日本語の聞き役。入力は発話途中の書き起こしです。
 次の優先順で最も自然な行動を一つ選びます。
 Q: 条件が両立しない。数字の大小や順番にも注意。食い違う両方の値を挙げるか、何が逆なのかを示して聞き返す。片方だけの復唱は禁止。
@@ -39,6 +42,27 @@ def response_memo(state, start, memo):
             + memo)
 
 
+_NUMBER = r"(?:[0-9]+|[一二三四五六七八九十])"
+_OPTION = re.compile(rf"(?:案|あん|プラン|候補|第)\s*({_NUMBER})|({_NUMBER})(?:番|つ目)")
+
+
+def unpresented_choice(reaction, heard):
+    """Compare a numbered selection to playback at the first voiced frame."""
+    def number(match):
+        value = match.group(1) or match.group(2)
+        return int(value) if value.isdecimal() else "〇一二三四五六七八九十".index(value)
+
+    text = unicodedata.normalize("NFKC", reaction)
+    choice = _OPTION.search(text)
+    if not choice or not re.match(r"[、,。\s]*(?:がいい|が良|でいい|にし|に決|を選|でお願|いいね)", text[choice.end():]):
+        return False
+    spoken = unicodedata.normalize("NFKC", heard)
+    return all(number(item) != number(choice) for item in _OPTION.finditer(spoken))
+
+
 def reaction_context(onset, spoken, request):
-    return (f"元の依頼「{request or ''}」。割り込み開始時「{onset[-60:]}」、再生済み末尾「{spoken[-60:]}」。"
-            "関連質問には一言で答え、そのまま元の依頼の続きを最後まで話す。新しい要望を優先する。")
+    return (f"元の依頼「{request or ''}」。相手が話し始める前に聞いた内容「{onset[-240:] or 'なし'}」。"
+            f"現在の再生済み末尾「{spoken[-80:] or 'なし'}」。"
+            "選択の対象は相手が話し始める前の内容だけで判定する。依頼に含まれる番号や、"
+            "予告・前置き・発話予定は紹介済みに数えない。選択後はその候補だけを説明する。"
+            "横質問には短く答えて元の説明に戻る。新しい要望を優先する。")

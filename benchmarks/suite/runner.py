@@ -238,26 +238,34 @@ async def run_case(
                     if txt:
                         user_overlaps.append((at, txt))
 
+        async def wait_for_reply(done_before: int, barge_ins_before: int, step_end: float, timeout_sec: float):
+            """Keep driving the realtime server until completion or audio inactivity."""
+            while True:
+                await _send_frame(None)
+                now = time.monotonic() - t0
+                last_audio = state["ai_last_audio_ts"]
+                if len(barge_ins) > barge_ins_before:
+                    # A YIELD ends the interrupted response, not the new reply.
+                    complete = any(r.start_sec >= barge_ins[-1] for r in ai_responses)
+                else:
+                    complete = state["ai_done_count"] > done_before
+                if complete and not state["in_main_response"] and now - last_audio >= 1.2:
+                    return
+                if now - max(step_end, last_audio) >= timeout_sec:
+                    if state["in_main_response"]:
+                        trigger_errors.append(f"AI audio stalled for {timeout_sec:g}s before completion")
+                    return
+
         async def send_loop() -> None:
             try:
                 for idx, (step, variants) in enumerate(zip(spec.steps, synth_steps)):
                     key = ""
                     heard = ""
-                    prev_done = state["ai_done_count"]
                     if step.trigger == "after_idle":
-                        if idx == 0:
-                            await _send_silence_for(step.delay_sec)
-                        else:
-                            # Wait for previous AI turn to finish (transcript.done + audio quiet)
-                            wait_until = time.monotonic() + spec.steps[idx - 1].response_timeout_sec
-                            while time.monotonic() < wait_until:
-                                await _send_frame(None)
-                                now_rel = time.monotonic() - t0
-                                quiet_s = now_rel - state["ai_last_audio_ts"]
-                                if state["ai_done_count"] > prev_done - 1 and state["ai_done_count"] >= 1 and quiet_s >= 0.75:
-                                    break
-                            await _send_silence_for(step.delay_sec)
+                        await _send_silence_for(step.delay_sec)
                     elif step.trigger == "during_ai_speech":
+                        if idx == 0:
+                            raise ValueError("An overlap requires a preceding user step")
                         key = None
                         matched_ts = None
                         deadline = time.monotonic() + step.max_wait_ai_sec + 12
@@ -284,9 +292,14 @@ async def run_case(
                                 break
                         if key is None:
                             trigger_errors.append(f"{step.label}: overlap trigger not reached, heard={heard!r}")
-                            return
+                            # The reaction window closed, but the previous reply may
+                            # still be playing. Drain it and skip dependent steps.
+                            await wait_for_reply(done_before, barge_ins_before, step_end,
+                                                 spec.steps[idx - 1].response_timeout_sec)
+                            break
 
                     step, synth = variants[key]
+                    done_before = state["ai_done_count"]
                     barge_ins_before = len(barge_ins)
                     # Stream the male-voice user PCM at 80ms cadence
                     last_voiced = None
@@ -325,38 +338,7 @@ async def run_case(
                     # If next step is NOT during_ai_speech, wait for AI response to complete
                     next_is_overlap = (idx + 1 < len(spec.steps)) and (spec.steps[idx + 1].trigger == "during_ai_speech")
                     if not next_is_overlap:
-                        done_before = state["ai_done_count"]
-                        hard_deadline = time.monotonic() + max(28.0, step.response_timeout_sec)
-                        idle_deadline = time.monotonic() + step.response_timeout_sec
-                        seen_response = False
-                        while time.monotonic() < hard_deadline:
-                            await _send_frame(None)
-                            now_rel = time.monotonic() - t0
-                            if step.trigger == "during_ai_speech" and len(barge_ins) > barge_ins_before:
-                                # When a barge-in (YIELD) happened during this overlap step, ignore the
-                                # interrupted AI turn finishing and wait for the NEW post-barge-in reply!
-                                if any(r.start_sec >= barge_ins[-1] for r in ai_responses):
-                                    seen_response = True
-                            elif state["ai_done_count"] > done_before:
-                                seen_response = True
-                            if seen_response and (now_rel - state["ai_last_audio_ts"]) >= 1.2:
-                                break
-                            # If AI is still actively streaming audio, keep waiting up to hard_deadline
-                            ai_actively_streaming = (
-                                state["ai_last_audio_ts"] > step_end
-                                and (now_rel - state["ai_last_audio_ts"]) < 1.8
-                            )
-                            if not ai_actively_streaming and time.monotonic() >= idle_deadline:
-                                break
-                            # Also finish cleanly if CONTINUE finished an already-started turn (only when NO barge-in occurred!)
-                            if (
-                                step.trigger == "during_ai_speech"
-                                and len(barge_ins) == 0
-                                and state["ai_done_count"] >= 1
-                                and (now_rel - step_end) >= 2.5
-                                and (now_rel - state["ai_last_audio_ts"]) >= 1.2
-                            ):
-                                break
+                        await wait_for_reply(done_before, barge_ins_before, step_end, step.response_timeout_sec)
                 await _send_silence_for(0.5)
                 # Flush any in-progress transcript that was still streaming at session end
                 if state["active_ai_start_ts"] is not None:

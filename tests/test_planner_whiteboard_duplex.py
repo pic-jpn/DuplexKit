@@ -322,11 +322,16 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
                     "では箱根のモデルコースをご案内しますね。」",
                 ]
             )
-            # Seed vocal buffer with 2 short clauses: clause 1 playing (< 18 frames), clause 2 unplayed
+            # The user selects a name only after hearing the first option.
             session.vocal_buffer.start_new_assistant_turn()
             wav1 = tts.synthesize_clause("案1は箱根。", session.speaker_profile)
             wav2 = tts.synthesize_clause("案2は軽井沢。", session.speaker_profile)
             session.vocal_buffer.enqueue_clause_waveform(wav1, text="案1は箱根。")
+            for _ in range(100):
+                session.vocal_buffer.pop_next_frame()
+                if session.vocal_buffer.spoken_assistant_text == "案1は箱根。":
+                    break
+            self.assertEqual(session.vocal_buffer.spoken_assistant_text, "案1は箱根。")
             session.vocal_buffer.enqueue_clause_waveform(wav2, text="案2は軽井沢。")
             session.current_planned_assistant_text = "案1は箱根。案2は軽井沢。"
 
@@ -648,6 +653,32 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         self.assertTrue(res2["ok"])
         self.assertFalse(res2["is_complete"])
         self.assertIn("「竹林の小径」", res2["first_clause"])
+
+    def test_yield_playback_evidence_survives_ack_and_prefetch(self) -> None:
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(
+            driver=driver, n_ctx=8192, n_seq_max=2, enable_think_seq=False,
+            enable_prosody=False, asr_transcribe_fn=lambda pcm, sr: "",
+        )
+        heard = "最初は姫路城です。"
+        draft = "続いて屋久島です。"
+        brain.turn_push_probe(text="世界遺産を教えて")
+        driver.set_scripted_replies([heard + draft + "」"])
+        list(brain.turn_speak_stream())
+        brain.turn_sync_interrupt(action="YIELD", spoken_text=heard)
+        self.assertEqual(brain.turn_history[-1][1], heard)
+
+        def note():
+            tokens = brain._build_turn_close_note_tokens([], steer_memo=draft)
+            return "".join(driver.token_to_piece(t) for t in tokens)
+
+        for question in ("もう十分です", "今話した場所は？"):
+            brain.turn_push_probe(text=question)
+            self.assertIn(heard, note())
+            self.assertNotIn(draft, note())
+            driver.set_scripted_replies(["わかりました。」"])
+            list(brain.turn_speak_stream())
+        self.assertNotIn(heard, note())
 
     def test_b6_unspoken_reaction_prompt_grounding_and_scorer(self) -> None:
         from benchmarks.suite.cases import ALL_CASES

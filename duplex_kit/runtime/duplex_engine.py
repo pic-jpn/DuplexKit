@@ -26,7 +26,7 @@ from duplex_kit.audio.audio_utils import (
 from duplex_kit.audio.prosody_lite import StreamingProsodyTracker
 from duplex_kit.audio.speech_cpp_asr import SpeechCppASR
 from duplex_kit.audio.tts_timing import current_timing, profile_clause, TurnTiming
-from duplex_kit.config import DuplexKitConfig
+from duplex_kit.config import DuplexKitConfig, detect_active_model_preset
 from duplex_kit.llm.clause_parser import ClauseStreamParser, LLMStreamEvent, SpeechStyleDirective
 from duplex_kit.llm.streaming_kv_brain import StreamingKVBrain
 from duplex_kit.llm.thought_board import SplitBrainThinker, ThoughtBoard
@@ -36,7 +36,7 @@ from duplex_kit.runtime.duplex_base import (
     FrameStepResult as NativeFrameStepResult,
 )
 from duplex_kit.runtime.text_cues import IncrementalTranscript, StopProbe
-from duplex_kit.llm.listener import parse_listener_output, reaction_context, response_memo
+from duplex_kit.llm.listener import parse_listener_output, reaction_context, response_memo, unpresented_choice
 from duplex_kit.runtime.conversation import ConversationState
 from duplex_kit.runtime.turn_policy import (
     EagernessProfile,
@@ -326,8 +326,8 @@ class _StreamingKVState:
     overlap_consec_yield: int = 0
     overlap_last_action: str = ""
     overlap_final_probed: bool = False
-    overlap_onset_spoken_text: str = ""
-    overlap_onset_ts: float = 0.0
+    # None means no snapshot. An empty string means no audio was heard yet.
+    overlap_onset_spoken_text: Optional[str] = None
     last_ai_turn_user_bcs: List[str] = field(default_factory=list)
     active_reaction_directive: str = ""
 
@@ -427,6 +427,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.enable_listening_backchannel = bool(getattr(d, "enable_listening_backchannel", True))
         self.enable_reaction_bridge = bool(getattr(d, "enable_reaction_bridge", False))
         self.turn_policy = TurnPolicy(
+            gemma12_text=detect_active_model_preset(config) == "gemma4_12b_q4",
             speak_prob_paused_threshold=self.speak_prob_paused_threshold,
             bc_cooldown_floor_frames=self.bc_cooldown_frames,
         )
@@ -957,6 +958,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     gen_ms = float(res.get("gen_ms", 0.0) or 0.0)
                 if not bc_text or len(bc_text) > 16:
                     return
+                # The model may repeat the last audible reaction despite avoid_words.
+                if self.turn_policy.gemma12_text and emitted_copy and bc_text == emitted_copy[-1]:
+                    return
                 wav = self._synthesize_backchannel_wav(session, bc_text, style_name=bc_style)
                 if wav is None or wav.numel() == 0:
                     return
@@ -1429,8 +1433,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st_init.sb_last_prov_voiced = 0
         st_init.sb_pause_prov_fired = False
         st_init.sb_turn_started = False
-        st_init.overlap_onset_spoken_text = ""
-        st_init.overlap_onset_ts = 0.0
+        st_init.overlap_onset_spoken_text = None
         steer_memo_now = (
             self.thinker.get_ready_steer_memo(current_voiced_frames=sb_voiced_count)
             if self.thinker is not None
@@ -1906,8 +1909,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st.overlap_last_action = ""
         st.overlap_final_probed = False
         st.overlap_last_asr_text = ""
-        st.overlap_onset_spoken_text = ""
-        st.overlap_onset_ts = 0.0
+        st.overlap_onset_spoken_text = None
         st.speak_in_flight = False
 
         session.generation_epoch += 1
@@ -2016,12 +2018,19 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             pcm_bytes = _pcm_24k_to_16k_f32_bytes(chunk_24k, gain=gain)
         else:
             pcm_bytes = b""
-        spoken_so_far, remaining = session.vocal_buffer.get_current_and_remaining_text()
-        if not remaining:
+        if is_first:
+            # A clause can still be playing. Even the tail of that clause was
+            # unheard when the listener started reacting.
+            playback = session.vocal_buffer.get_playback_status()
+            played = playback["spoken_text"]
+            spoken_so_far = st.overlap_onset_spoken_text
+            if spoken_so_far is None:
+                spoken_so_far = played
+            queued = played + playback["unplayed_text"]
             planned = session.current_planned_assistant_text
-            remaining = planned[len(spoken_so_far):] if planned.startswith(spoken_so_far) else planned
-        if not remaining.strip():
-            remaining = "（現在の文節をそのまま話し続けている）"
+            if planned.startswith(queued):
+                queued = planned
+            remaining = queued.removeprefix(spoken_so_far)
 
         # Preserve the overlap until the final transcript is available: a stop
         # needs the original audio for YIELD, even when the model proposed STEER.
@@ -2156,8 +2165,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         if user_finished:
                             reaction_text = cur_asr
                             onset_snap = st.overlap_onset_spoken_text
-                            st.overlap_onset_spoken_text = ""
-                            st.overlap_onset_ts = 0.0
+                            st.overlap_onset_spoken_text = None
                             st.overlap_active = False
                             st.overlap_chunk_frames.clear()
                             st.overlap_pcm_history.clear()
@@ -2172,8 +2180,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                             session.generation_epoch += 1
                             steer_epoch = session.generation_epoch
                             st.speak_in_flight = True
-                            _, rem_in_cur_clause = session.vocal_buffer.get_current_and_remaining_text()
-                            del rem_in_cur_clause
                             drop_cur = bool(
                                 session.vocal_buffer.is_held
                                 or session.vocal_buffer.buffered_turn_seconds > 4.5
@@ -2213,7 +2219,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         epoch: int,
         user_reaction: str,
         drop_current_clause: bool = False,
-        onset_spoken: str = "",
+        onset_spoken: Optional[str] = None,
     ) -> None:
         """
         2-phase parallel reaction merge (Planner + Whiteboard [plan] + Talker):
@@ -2242,13 +2248,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             #    contains STRICTLY the subsequent unplayed clauses (zero overlap!).
             session.vocal_buffer.set_provisional_duck(False)
             pb_status = session.vocal_buffer.get_playback_status()
+            played_at_merge = str(pb_status.get("spoken_text") or "")
             planned_before = session.current_planned_assistant_text
             if drop_current_clause or session.vocal_buffer.is_held:
                 _, committed_spoken = session.vocal_buffer.interrupt_barge_in()
                 discarded_remaining = str(pb_status.get("unplayed_text") or "")
             else:
                 session.vocal_buffer.set_hold(False)
-                _, rem_after_cur = session.vocal_buffer.get_current_and_remaining_text()
                 committed_spoken, rem_cur_frames = session.vocal_buffer.truncate_after_current_clause()
                 # Safety cap: if the current clause still has > 18 frames (~1.44s) left, fade out now
                 # so the user does not wait > 1.5s before hearing their steering acknowledged.
@@ -2256,7 +2262,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     _, committed_spoken = session.vocal_buffer.interrupt_barge_in()
                     discarded_remaining = str(pb_status.get("unplayed_text") or "")
                 else:
-                    discarded_remaining = rem_after_cur
+                    discarded_remaining = (played_at_merge + pb_status["unplayed_text"]).removeprefix(committed_spoken)
             if planned_before.startswith(committed_spoken):
                 tail_beyond = planned_before[len(committed_spoken) :]
                 if len(tail_beyond) > len(discarded_remaining):
@@ -2280,11 +2286,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     return
 
                 st_merge = self._get_kv_state(session)
-                onset_clean = (onset_spoken or committed_spoken).strip()
+                onset_clean = (played_at_merge if onset_spoken is None else onset_spoken).strip()
                 request = st_merge.original_request
                 if not request and st_merge.original_request_pcm and self._sb_asr is not None:
                     request = self._sb_asr.transcribe_pcm_f32(st_merge.original_request_pcm, 16000)
-                immediate_directive = reaction_context(onset_clean, committed_spoken, request)
+                immediate_directive = reaction_context(onset_clean, played_at_merge, request)
                 with session.state_lock:
                     if session.closed or session.generation_epoch != epoch:
                         return
@@ -2294,7 +2300,9 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 # Phase 1: Optional 1-clause reaction bridge on Talker (seq_id=0) + seq_rm rollback.
                 # Controlled independently by `enable_reaction_bridge` (NOT `enable_listening_backchannel`);
                 # when skipped, Phase 2 (`turn_plan_continue_stream`) performs the seq_rm rollback directly.
-                if self.enable_reaction_bridge:
+                if unpresented_choice(user_reaction, onset_clean):
+                    bres = {"ok": True, "text": "その案はこれから紹介しますね。", "style": "natural"}
+                elif self.enable_reaction_bridge:
                     bres = self.kv_client.turn_reaction_bridge(
                         spoken_text=committed_spoken,
                         user_reaction=user_reaction,
@@ -2679,6 +2687,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     st.overlap_hold_frames = 0
 
                 if is_voiced:
+                    if not st.overlap_active and not st.overlap_chunk_frames:
+                        st.overlap_onset_spoken_text = session.vocal_buffer.spoken_assistant_text.strip()
                     st.overlap_silence_frames = 0
                     st.overlap_final_probed = False
                     st.overlap_voiced_frames += 1
@@ -2700,12 +2710,6 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         st.overlap_active = True
                         st.stop_probe = StopProbe()
                         st.overlap_start_frame = frame_idx - len(st.overlap_chunk_frames)
-                        now_mono = time.monotonic()
-                        if (not st.overlap_onset_spoken_text) or (now_mono - st.overlap_onset_ts) > 3.5:
-                            st.overlap_onset_spoken_text = (
-                                getattr(session.vocal_buffer, "spoken_assistant_text", "") or ""
-                            ).strip()
-                            st.overlap_onset_ts = now_mono
                         st.overlap_last_asr_text = ""
                         st.overlap_last_action = ""
                         st.overlap_final_probed = False

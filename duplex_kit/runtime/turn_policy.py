@@ -123,7 +123,9 @@ class TurnPolicy:
         speak_prob_paused_threshold: float = 0.52,
         bc_cooldown_floor_frames: int = 25,
         overlap_sustained_yield_frames: int = 18,
+        gemma12_text: bool = False,
     ) -> None:
+        self.gemma12_text = gemma12_text
         self.speak_prob_paused_threshold = float(speak_prob_paused_threshold)
         self.bc_cooldown_floor_frames = int(bc_cooldown_floor_frames)
         self.overlap_sustained_yield_frames = int(overlap_sustained_yield_frames)
@@ -158,6 +160,22 @@ class TurnPolicy:
         # require >= 15 silence frames (1.20s) so dramatic ~1.0s inter-sentence pauses never cut in.
         in_long_monologue = inp.voiced_frames >= 90
         min_stage1_sil = 15 if in_long_monologue else 1
+        if self.gemma12_text and not inp.audio_stream and inp.has_asr_text:
+            # A long reading can have sentence gaps beyond 1.2 s. Keep the
+            # floor through 1.6 s, including speculative first-clause rechecks.
+            if inp.voiced_frames >= 375:
+                min_stage1_sil = 20
+            elif not in_long_monologue and inp.vap_ready and prof.name == "medium":
+                # ASR can punctuate a phrase before the request resumes.
+                # Keep a 720 ms pause when the projected shift is uncertain.
+                if inp.vap_p_fut < 0.70:
+                    min_stage1_sil = 9
+                # Gemma can keep voting for a backchannel or WAIT after a
+                # short answer. Require both horizons to project a handover.
+                if (inp.voiced_frames >= 6 and not inp.vowel_stretch and inp.p_i < 0.25
+                        and inp.silence_frames >= 9
+                        and inp.vap_p_now >= 0.72 and inp.vap_p_fut >= prof.vap_turn_end_thr):
+                    return TurnDecision("SPEAK", "text_acoustic_handover")
         eff_vap_thr = max(prof.vap_turn_end_thr, 0.50) if in_long_monologue else prof.vap_turn_end_thr
         eff_fallback_sil = max(prof.llm_fallback_sil_frames, 15) if in_long_monologue else prof.llm_fallback_sil_frames
 

@@ -51,7 +51,7 @@ class TurnStep:
     reject_if_heard: str = ""
     max_wait_ai_sec: float = 10.0
     segments: Tuple[UtteranceSegment, ...] = ()
-    # Optional wait timeout for AI response after this step ends
+    # Maximum inactivity after input ends or the latest AI audio chunk.
     response_timeout_sec: float = 14.0
     label: str = ""
 

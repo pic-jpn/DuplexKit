@@ -114,6 +114,14 @@ class ConversationTests(unittest.TestCase):
         session.vocal_buffer.enqueue_clause_waveform.assert_called_once()
         self.assertEqual(st.turn_bc_texts, ["おおっ"])
 
+    def test_numbered_choice_uses_only_heard_options(self):
+        from duplex_kit.llm.listener import unpresented_choice
+        self.assertTrue(unpresented_choice("あん1がいいね。", "週末の"))
+        self.assertTrue(unpresented_choice("案２にします", "案1は箱根です"))
+        self.assertFalse(unpresented_choice("案1がいいね", "一つ目は箱根です"))
+        self.assertFalse(unpresented_choice("箱根がいいね", "まずは箱根"))
+        self.assertFalse(unpresented_choice("案1を教えて", ""))
+
     def test_final_transcript_probe_without_new_audio_rows(self):
         from threading import Lock
         from duplex_kit.llm.streaming_kv_brain import StreamingKVBrain
@@ -166,7 +174,12 @@ class ConversationTests(unittest.TestCase):
             with self.subTest(action=action):
                 self._check_question_action(action)
 
-    def _check_question_action(self, action):
+    def test_overlap_uses_first_voiced_frame_not_queued_clause(self):
+        for onset in ("", "まずは"):
+            with self.subTest(onset=onset):
+                self._check_question_action("CONTINUE", onset=onset)
+
+    def _check_question_action(self, action, onset=None):
         from threading import Lock
         import torch
         engine = Mock(active_input_mode="audio_stream", vap_detector=None)
@@ -175,12 +188,19 @@ class ConversationTests(unittest.TestCase):
         session = Mock(state_lock=Lock(), closed=False, generation_epoch=1, overlap_events=[])
         session.vocal_buffer.is_held = False
         session.vocal_buffer.buffered_turn_seconds = 0.4
-        session.vocal_buffer.get_current_and_remaining_text.return_value = ("まずは", "設定します")
+        session.current_planned_assistant_text = "まずは設定します。次に保存します。"
+        session.vocal_buffer.get_playback_status.return_value = {
+            "spoken_text": "まずは設", "unplayed_text": "定します。",
+        }
         state = _StreamingKVState(overlap_active=True, overlap_voiced_frames=4,
+                                  overlap_onset_spoken_text=onset,
                                   overlap_silence_frames=6, overlap_pcm_history=[torch.ones(7680)])
         StreamingKVDuplexEngine._launch_kv_overlap_probe(
-            engine, session, state, None, 1, is_first=False, user_finished=True)
+            engine, session, state, None, 1, is_first=onset is not None, user_finished=True)
         session.overlap_thread.join(timeout=5)
+        if onset is not None:
+            engine.kv_client.overlap_begin.assert_called_once_with(
+                ai_spoken=onset, ai_remaining=session.current_planned_assistant_text[len(onset):])
         self.assertEqual(session.overlap_events[-1]["action"], action)
         self.assertEqual(state.conversation.style, "gentle")
         self.assertEqual(engine.kv_client.overlap_push_probe.call_args.kwargs["final_transcript"], "ちなみに無料ですか？")

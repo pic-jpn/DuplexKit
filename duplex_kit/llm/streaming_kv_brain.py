@@ -31,7 +31,7 @@ import numpy as np
 
 from duplex_kit.audio.prosody_lite import ProsodySnapshot, StreamingProsodyTracker
 from duplex_kit.audio.speech_cpp_asr import DEFAULT_SPEECH_CPP_ASR_ENDPOINT, SpeechCppASR
-from duplex_kit.config import DuplexKitConfig, REPO_ROOT
+from duplex_kit.config import DuplexKitConfig, REPO_ROOT, detect_active_model_preset
 from duplex_kit.llm.kv_driver import BaseKVDriver, KVInputMode, create_kv_driver
 from duplex_kit.llm.kv_profiles import (
     ModelKVProfile,
@@ -487,6 +487,7 @@ class StreamingKVBrain:
         max_vision_frames_in_kv: int = 2,
         enable_prosody: bool = True,
         system_template: Optional[str] = None,
+        overlap_template: str = OVERLAP_SYSTEM_PROMPT,
     ):
         self.model_path = model_path
         self.mmproj_path = str(mmproj_path or "")
@@ -499,6 +500,7 @@ class StreamingKVBrain:
         self.max_vision_frames_in_kv = max(1, int(max_vision_frames_in_kv))
         self.enable_prosody = bool(enable_prosody)
         self.system_template = (system_template or "").strip() or load_default_foreground_system_template()
+        self.overlap_template = overlap_template
         self._seq_main = int(seq_main)
         self._seq_ovl = int(seq_ovl)
         self._owns_driver = bool(owns_driver and driver is None)
@@ -618,6 +620,7 @@ class StreamingKVBrain:
         self._ai_turn_kind: str = "normal"
         self._ai_turn_had_audio: bool = False
         self._last_turn_interrupted_spoken: Optional[str] = None
+        self._interrupt_replies_left = 0
         self._current_turn_user_text: str = ""
         self._current_turn_recorded_in_history: bool = False
         # Clause-level KV checkpoints & reaction bridge anchor for zero-spoiler seq_rm rollback
@@ -1058,8 +1061,9 @@ class StreamingKVBrain:
             self.pos0_ai_start = self.pos0_sys
             self.pos0 = self.pos0_sys
             self._last_turn_interrupted_spoken = None
+            self._interrupt_replies_left = 0
 
-            sys1 = self.profile.format_system_turn(OVERLAP_SYSTEM_PROMPT)
+            sys1 = self.profile.format_system_turn(self.overlap_template)
             tok1 = self.driver.tokenize(
                 sys1, add_special=self.profile.add_bos_on_system, parse_special=True
             )
@@ -1542,6 +1546,20 @@ class StreamingKVBrain:
         if clean_bc:
             parts.append(f"返答の冒頭で繰り返さないこと。聴取中の自分の相槌:{'→'.join(clean_bc[-3:])}")
         memo_clean = (steer_memo or "").strip()
+        if self.is_text_only and self.profile.name == "gemma4":
+            request = self._feeder.last_text(self._seq_main) or ""
+            if re.search(r"案\s*[1１一]から", request):
+                parts.append("番号付きの提案。最初の一文で提案の件数だけを予告し、次の文から案番号と内容を順に伝える。")
+        if self._interrupt_replies_left and self._last_turn_interrupted_spoken is not None:
+            # Both prefetch and committed decoding need the same playback evidence.
+            # Do not carry a stale planner instruction to resume the cancelled list.
+            heard = self._last_turn_interrupted_spoken[-320:] or "発話なし"
+            memo_clean = (
+                f"中断された回答の再生記録「{heard}」。これ以降の予定は破棄済み。"
+                "停止を求められたら短く了承して終了。既に話した内容を尋ねられたら"
+                "再生記録にある内容だけを引用して答える。残りの紹介は再開を頼まれた時だけ。"
+                "別の質問には新しい依頼を優先する。"
+            )
         if memo_clean and not memo_clean.upper().startswith("NONE"):
             if not memo_clean.startswith("[memo:"):
                 memo_clean = f"[memo: {memo_clean}]"
@@ -2085,7 +2103,10 @@ class StreamingKVBrain:
                             self.turn_end_tokens, self.pos0, seq_id=self._seq_main, need_last_logit=False
                         )
                     self.pos0_turn_start = self.pos0
-                    self._last_turn_interrupted_spoken = None
+                    if self._interrupt_replies_left:
+                        self._interrupt_replies_left -= 1
+                        if not self._interrupt_replies_left:
+                            self._last_turn_interrupted_spoken = None
                     if full_emitted:
                         self.turn_history.append((user_turn_text, full_emitted))
                         if len(self.turn_history) > 16:
@@ -2290,7 +2311,7 @@ class StreamingKVBrain:
             del unplayed_text  # Never leak unplayed draft text into Talker prompt as if already spoken
             spoken_trim = (spoken_text or "").strip()[-80:] if spoken_text is not None else ""
             spoken_ground = (
-                f"実際に声に出したのは「{spoken_trim or '（まだ何も声に出していない）'}」まで（これ以降はまだ一切話していない）。"
+                f"再生中の文節を含む接続位置「{spoken_trim or '（まだ何も声に出していない）'}」。"
                 if spoken_text is not None
                 else ""
             )
@@ -2382,6 +2403,7 @@ class StreamingKVBrain:
                         )
                     self.pos0_turn_start = self.pos0
                     self._last_turn_interrupted_spoken = None
+                    self._interrupt_replies_left = 0
                     if full_emitted:
                         self.turn_history.append((u_clean, full_emitted))
                         if len(self.turn_history) > 16:
@@ -2504,6 +2526,7 @@ class StreamingKVBrain:
                         )
                     self.pos0_turn_start = self.pos0
                     self._last_turn_interrupted_spoken = None
+                    self._interrupt_replies_left = 0
                     if full_emitted:
                         self.turn_history.append((f"[ツール結果: {tool_name}]", full_emitted))
                         if len(self.turn_history) > 16:
@@ -2534,6 +2557,11 @@ class StreamingKVBrain:
             act = str(action or "").upper()
             spoken_clean = (spoken_text or "").strip()
             steered_clean = (steered_text or "").strip()
+            if act == "YIELD":
+                # Keep the audible prefix through the stop acknowledgement and
+                # the next question. Speculative generations do not consume it.
+                self._last_turn_interrupted_spoken = spoken_clean
+                self._interrupt_replies_left = 2
             s_tag_char = self.profile.turn_tag_chars[2]
             close_a = self.profile.audio_close(self.support_stream) if self._ai_turn_had_audio else ""
             user_close = "" if self._ai_turn_kind in ("tool_result", "reaction") else f"{close_a}{self.profile.user_suffix}"
@@ -2562,7 +2590,6 @@ class StreamingKVBrain:
                         if len(self.turn_history) > 16:
                             self.turn_history = self.turn_history[-16:]
                         self._current_turn_recorded_in_history = True
-                    self._last_turn_interrupted_spoken = spoken_clean
                 self._speak_abort_event.clear()
                 self._ensure_kv_headroom(needed=512, force_vision_trim=True)
                 return {
@@ -2609,7 +2636,6 @@ class StreamingKVBrain:
                         self.pos0_turn_start = self.pos0
                         self.pos0_ai_start = self.pos0
                         self._record_interrupted_turn_history_locked(interrupted_body)
-                        self._last_turn_interrupted_spoken = spoken_clean
                 elif act == "STEER":
                     u_note = (user_note or "（AI発話中にユーザーが割り込んで話題を軌道修正）").strip()
                     if self._ai_turn_kind == "tool_result":
@@ -2647,7 +2673,6 @@ class StreamingKVBrain:
                 interrupted_body = spoken_clean if len(spoken_clean) > 4 else ""
                 self._record_interrupted_turn_history_locked(interrupted_body)
                 self._compact_seq0_history(keep_recent_turns=6, summarize=False, preserve_vision=True)
-                self._last_turn_interrupted_spoken = spoken_clean
 
             self._speak_abort_event.clear()
             self._ensure_kv_headroom(needed=512, force_vision_trim=True)
@@ -2859,7 +2884,7 @@ class StreamingKVBrain:
                 if user_finished and action in ("CONTINUE", "STEER"):
                     tag = self.overlap_tags["C" if action == "CONTINUE" else "T"]
                     self.driver.decode_tokens([tag, *self.feedback_prefix], probe_end,
-                                              seq_id=self._seq_ovl, need_last_logit=True)
+                                                          seq_id=self._seq_ovl, need_last_logit=True)
                     scores = self.driver.get_logits_subset(list(self.feedback_styles.values()))
                     style = max(self.feedback_styles, key=lambda key: scores[self.feedback_styles[key]])
             finally:
@@ -3215,6 +3240,22 @@ class StreamingKVBrain:
     def from_config(cls, config: DuplexKitConfig) -> "StreamingKVBrain":
         """Build an in-process Single-model multi-seq TextKV or Streaming Audio KV brain."""
         mmproj = config.llm.resolved_mmproj_path()
+        foreground = config.prompts.load_foreground_system()
+        overlap = OVERLAP_SYSTEM_PROMPT
+        if detect_active_model_preset(config) == "gemma4_12b_q4":
+            foreground += (
+                "\n音声認識の句点だけで発話終了と判断しない。条件を並べている途中や依頼の前置きは[W]。"
+                "聞き返しへの回答や希望条件の変更が完結したら[S]。"
+                "\n候補を説明するときは総論や復唱を省き、最初の候補名から話し始める。"
+                "地名や施設などの列挙は前置きなしで「まずは〇〇です。」と固有名詞をすぐ言う。"
+                "「案1」などの案番号をユーザーが指定した提案に限り、件数を短く予告して各案の番号と名称を対にする。"
+                "一つずつ求められたら最初の候補を説明し終えるまで他の候補名を出さない。"
+            )
+            overlap += (
+                "\n単なる賛同は[C]。番号や名前を指定した選択は、短い感想の形でも[T]。"
+                "音声認識で表記が崩れていても、発話済みと発話予定を区別する。"
+                "未紹介の候補を選ばれた場合は[T]で、これから紹介することを最初に伝える。"
+            )
         return cls(
             model_path=config.llm.resolved_model_path(),
             mmproj_path=mmproj,
@@ -3230,5 +3271,6 @@ class StreamingKVBrain:
             asr_language=config.asr.language,
             force_text_audio=(not bool(mmproj)),
             enable_prosody=config.audio.enable_prosody,
-            system_template=config.prompts.load_foreground_system(),
+            system_template=foreground,
+            overlap_template=overlap,
         )

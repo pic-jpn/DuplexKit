@@ -3,6 +3,8 @@ import base64
 import json
 import tempfile
 import unittest
+import wave
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -92,6 +94,61 @@ class SuiteTests(unittest.TestCase):
 
 
 class WireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missed_overlap_records_long_reply_to_last_pcm(self):
+        # Advance the runner's frame clock without changing the event loop clock.
+        now = 0.0
+        sleep = asyncio.sleep
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+            await sleep(.003)
+
+        async def handler(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json({"type": "session.created"})
+            await ws.receive_json()
+            await ws.send_json({"type": "session.updated"})
+            frames = 0
+            async for frame in ws:
+                audio = frame.json()["audio"]
+                if not frames:
+                    if not any(base64.b64decode(audio)):
+                        continue
+                    await ws.send_json({"type": "response.created"})
+                    await ws.send_json({"type": "response.audio_transcript.delta", "delta": "まずは"})
+                frames += 1
+                if frames > 400:
+                    continue
+                pcm = np.full(1920, 4000 if frames == 400 else 1000, dtype=np.int16)
+                await ws.send_json({"type": "response.audio.delta", "delta": base64.b64encode(pcm).decode()})
+                if frames == 400:
+                    await ws.send_json({"type": "response.audio_transcript.done", "transcript": "まずは箱根です。"})
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/", handler)
+        spec = CASES_BY_ID["B6"]
+        spec = replace(spec, steps=(replace(spec.steps[0], response_timeout_sec=3), spec.steps[1]))
+        synth = SynthesizedStepAudio(np.full(1920, 1000, dtype=np.int16), .08)
+        async with TestServer(app) as server:
+            with (tempfile.TemporaryDirectory(dir=".") as tmp,
+                  patch("benchmarks.suite.runner.build_step_audio", return_value=synth),
+                  patch("benchmarks.suite.runner.time") as clock,
+                  patch("benchmarks.suite.runner.asyncio.sleep", advance)):
+                clock.monotonic.side_effect = lambda: now
+                url = str(server.make_url("/").with_scheme("ws"))
+                rec, score = await run_case(spec, url, "", Path(tmp), Path(tmp), "medium")
+                with wave.open(rec.stereo_wav) as wav:
+                    right = np.frombuffer(wav.readframes(wav.getnframes()), "<i2")[1::2]
+                self.assertGreater(right.max(), 3500)
+        self.assertFalse(score.passed)
+        self.assertEqual(len(rec.steps), 1)
+        self.assertIn("overlap trigger not reached", rec.trigger_errors[0])
+        self.assertEqual(rec.ai_responses[0].transcript, "まずは箱根です。")
+        self.assertGreater(rec.ai_responses[0].done_sec, 28)
+
     async def test_live_topic_controls_transmitted_pcm(self):
         sent = []
 
