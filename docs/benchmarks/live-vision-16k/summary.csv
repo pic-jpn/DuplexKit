@@ -1,0 +1,5 @@
+﻿model,monitor,turns,valid,early,timeout,median_ms,min_ms,max_ms,samples,gpu_mean,gpu_peak,vram_mean,vram_peak,vision_started,vision_completed,vision_completion_pct,system_peak,turns_with_vision,overlap_turns,errors,gap
+12b,0,6,6,0,0,922.0,656,1120,40,77.3,93.57,12.13,12.14,0,0,,15.55,0,0,0,110
+12b,1,6,6,0,0,941.0,722,1361,42,88.8,92.23,12.13,12.14,12,10,83.3,15.6,6,6,0,111
+e4b,0,6,6,0,0,727.0,721,877,41,51.1,87.13,8.63,8.65,0,0,,12.04,0,0,0,109
+e4b,1,6,6,0,0,792.0,643,1443,37,74.1,85.68,8.63,8.65,12,11,91.7,12.03,6,6,0,110

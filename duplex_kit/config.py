@@ -64,10 +64,11 @@ class UIConfig:
 class LLMConfig:
     model_path: str = ""
     mmproj_path: str = ""
+    force_text_audio: bool = False
     llama_dir: str = ""
     rocm_bin: str = ""
     profile: str = "auto"
-    n_ctx: int = 12288
+    n_ctx: int = 16384
     n_gpu_layers: int = -1
     temperature: float = 0.4
     max_new_tokens: int = 640
@@ -734,6 +735,25 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
 ]
 
 
+def _vision_preset(base_id: str, projector: str) -> Dict[str, Any]:
+    base = next(p for p in MODEL_PRESETS if p["id"] == base_id)
+    return {
+        **base,
+        "id": base_id + "_vision",
+        "label": base["label"].split(" — ")[0].replace("TextKV", "TextKV + Vision"),
+        "description": "画面認識と会話に同じ Gemma 4 を使用。音声は ASR 経由で入力。",
+        "mmproj_filename": projector,
+        "force_text_audio": True,
+        "values": dict(base["values"]),
+    }
+
+
+MODEL_PRESETS.extend([
+    _vision_preset("gemma4_12b_q4", "mmproj-gemma-4-12b-it-BF16.gguf"),
+    _vision_preset("gemma4_e4b_q4", "mmproj-gemma-4-E4B-it-Q8_0.gguf"),
+])
+
+
 def _resolve_preset_model_path(filename: str, preset: Dict[str, Any]) -> Path:
     return _default_data_dir() / "models" / filename
 
@@ -775,6 +795,8 @@ def detect_active_model_preset(cfg: DuplexKitConfig, active_model_id: str = "") 
         fname = preset["model_filename"].lower()
         fstem = Path(fname).stem.lower()
         wants_mmproj = bool(preset.get("mmproj_filename"))
+        if wants_mmproj and cfg.llm.force_text_audio != bool(preset.get("force_text_audio")):
+            continue
         if wants_mmproj == active_mmproj and any(c in (fname, fstem) for c in candidates if c):
             return preset["id"]
     return "custom"
@@ -805,11 +827,13 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
 
     prev_model_path = cfg.llm.resolved_model_path()
     prev_mmproj_path = cfg.llm.resolved_mmproj_path()
+    previous_force_text = cfg.llm.force_text_audio
     prev_fg_prompt = cfg.prompts.foreground_system
     prev_th_prompt = cfg.prompts.thinker_system
 
     cfg.llm.model_path = str(model_path)
     cfg.llm.mmproj_path = mm_path_str
+    cfg.llm.force_text_audio = bool(target.get("force_text_audio"))
 
     values = dict(target["values"])
     runtime_updates = {k: v for k, v in values.items() if not k.startswith("prompts.")}
@@ -842,7 +866,7 @@ def apply_model_preset(cfg: DuplexKitConfig, preset_id: str) -> Dict[str, Any]:
         "model_path": str(model_path),
         "mmproj_path": mm_path_str,
         "applied": applied,
-        "model_changed": bool(model_changed or mmproj_changed),
+        "model_changed": bool(model_changed or mmproj_changed or previous_force_text != cfg.llm.force_text_audio),
         "prompt_changed": prompt_changed,
     }
 

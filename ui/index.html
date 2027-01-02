@@ -4,7 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DuplexKit — Full-Duplex Voice Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath stroke='%231a73e8' stroke-width='2' stroke-linecap='round' d='M2 10v4M7 6v12M12 2v20M17 6v12M22 10v4'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css?v=2" />
+  <link rel="stylesheet" href="./agent.css">
 </head>
 <body>
   <div class="app-shell">
@@ -71,14 +73,15 @@
               <select id="speakerSelect"></select>
             </label>
 
-            <label class="field" style="margin-top: 14px;">
-              <span>Reference WAV (Optional · Zero-Shot Voice Clone)</span>
+            <div class="field" style="margin-top: 14px;">
+              <label for="refWavInput">Reference WAV (Optional · Zero-Shot Voice Clone)</label>
               <div class="file-row">
-                <input type="file" id="refWavInput" accept=".wav,audio/wav" />
+                <input type="file" id="refWavInput" accept=".wav,audio/wav" hidden />
+                <button id="btnChooseRef" class="btn btn-small btn-secondary" type="button">Choose WAV file</button>
                 <button id="btnClearRef" class="btn btn-small btn-secondary" type="button">Clear</button>
               </div>
               <small id="refWavStatus" class="muted">None (using preset voice)</small>
-            </label>
+            </div>
           </section>
 
           <section class="card">
@@ -155,6 +158,21 @@
             <div style="padding: 16px 20px;" class="muted">Connect to the API server to load live parameters...</div>
           </div>
         </section>
+        <section class="card agent-settings">
+          <h3>Agent settings</h3>
+          <label><input type="checkbox" id="agentEnabled" checked> Enable agent</label>
+          <label><input type="checkbox" id="agentVoiceScreen" checked> Capture the primary display once when asked by voice</label>
+          <label>Longest edge
+            <select id="agentSize"><option>1280</option><option>960</option><option>640</option></select> px
+          </label>
+          <label><input type="checkbox" id="agentWeb" checked> Web search via OpenAI</label>
+          <label><input type="checkbox" id="agentImages" checked> Image sources via OpenAI</label>
+          <label><input type="checkbox" id="agentOpenAI"> Ask OpenAI for additional help</label>
+          <label>Send screenshots to OpenAI
+            <select id="agentPolicy"><option value="ask">Ask each time</option><option value="deny">Never</option><option value="allow">Always allow</option></select>
+          </label>
+          <small>Search sends queries to OpenAI and may incur API charges. Set OPENAI_API_KEY on the server. Screenshot sharing is controlled separately.</small>
+        </section>
       </div>
     </main>
 
@@ -176,6 +194,35 @@
         </div>
       </section>
 
+      <div id="agentStage">
+        <section class="card agent-avatar">
+          <span class="active-profile-chip" id="agentState">Idle</span>
+          <iframe title="Live2D avatar" src="./live2d/embed.html"></iframe>
+          <div class="agent-meta">
+            <small id="agentInfo" role="status">Ready to connect</small>
+            <small id="agentScreenStatus"></small>
+          </div>
+        </section>
+        <aside id="agentPanel" class="card" aria-labelledby="agentTitle" hidden>
+          <header>
+            <h3 id="agentTitle" aria-live="polite"></h3>
+            <button id="agentClose" class="btn btn-outline btn-small" type="button">Dismiss</button>
+          </header>
+          <div id="agentContent"></div>
+        </aside>
+      </div>
+      <dialog id="agentZoom">
+        <button type="button" class="btn btn-secondary btn-small">Close</button>
+        <img alt="Primary display screenshot">
+      </dialog>
+      <dialog id="agentDialog">
+        <h3>Send this screenshot to OpenAI?</h3>
+        <p>Only the image shown below will be sent for analysis.</p>
+        <img alt="Screenshot to send">
+        <form method="dialog"><button class="btn btn-outline" value="no">Decline</button>
+        <button class="btn btn-primary" value="yes">Allow once</button></form>
+      </dialog>
+      <details class="agent-debug"><summary>Diagnostics · Audio / Thought Board</summary>
       <!-- Dual-Track Stage -->
       <section class="duplex-stage">
         <!-- TOP TRACK: USER / MIC INPUT -->
@@ -276,9 +323,12 @@
           <pre id="eventLog" class="event-log mono"></pre>
         </details>
       </section>
+      </details>
     </main>
   </div>
 
-  <script src="./app.js?v=2"></script>
+  <script src="./avatar.js"></script>
+  <script src="./agent.js"></script>
+  <script src="./app.js?v=3"></script>
 </body>
 </html>

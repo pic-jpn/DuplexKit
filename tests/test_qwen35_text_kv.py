@@ -6,6 +6,20 @@ from duplex_kit.llm.kv_driver import Qwen35TextKV
 
 
 class TextKVTests(unittest.TestCase):
+    def test_vision_presets_preserve_text_audio(self):
+        cfg = DuplexKitConfig(mock=True)
+        for key in ("gemma4_12b_q4_vision", "gemma4_e4b_q4_vision"):
+            apply_model_preset(cfg, key)
+            self.assertTrue(cfg.llm.force_text_audio)
+            self.assertTrue(cfg.llm.mmproj_path)
+            self.assertEqual(detect_active_model_preset(cfg), key)
+        before = cfg.llm.mmproj_path
+        result = apply_model_preset(cfg, "gemma4_e4b_q4_audio_kv")
+        self.assertEqual(cfg.llm.mmproj_path, before)
+        self.assertFalse(cfg.llm.force_text_audio)
+        self.assertTrue(result["model_changed"])
+        self.assertEqual(detect_active_model_preset(cfg), "gemma4_e4b_q4_audio_kv")
+
     def test_switch_from_audio(self):
         cfg = DuplexKitConfig()
         cfg.mock = True

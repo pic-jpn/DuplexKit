@@ -1,0 +1,48 @@
+{
+  "name": "Nekomimi Live2D Model v3",
+  "version": "3.1.0",
+  "canvas": {
+    "width": 864,
+    "height": 1152
+  },
+  "pivots": {
+    "neck": { "x": 432, "y": 465 },
+    "head": { "x": 432, "y": 345 },
+    "chest": { "x": 432, "y": 670 },
+    "frontHair": { "x": 420, "y": 185 },
+    "backHair": { "x": 432, "y": 320 },
+    "earLeft": { "x": 286, "y": 175 },
+    "earRight": { "x": 512, "y": 145 },
+    "mouth": { "x": 431, "y": 417 }
+  },
+  "layers": [
+    { "id": "back_hair",      "src": "assets/parts/back_hair.png",      "parallax": { "x": -7, "y": -4 } },
+    { "id": "body",           "src": "assets/parts/body.png",           "parallax": { "x": 3,  "y": 2 } },
+    { "id": "head_base",      "src": "assets/parts/head_base.png",      "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_normal",    "src": "assets/parts/expr_normal.png",    "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_smile",     "src": "assets/parts/expr_smile.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_shy",       "src": "assets/parts/expr_shy.png",       "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_angry",     "src": "assets/parts/expr_angry.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_surprised", "src": "assets/parts/expr_surprised.png", "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_closed",          "src": "assets/parts/expr_closed.png",          "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_closed_eyes",     "src": "assets/parts/expr_closed_eyes.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_normal_mouth",    "src": "assets/parts/expr_normal_mouth.png",    "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_shy_mouth",       "src": "assets/parts/expr_shy_mouth.png",       "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_angry_mouth",     "src": "assets/parts/expr_angry_mouth.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_surprised_mouth",   "src": "assets/parts/expr_surprised_mouth.png",   "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_normal_nomouth",    "src": "assets/parts/expr_normal_nomouth.png",    "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_smile_nomouth",     "src": "assets/parts/expr_smile_nomouth.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_shy_nomouth",       "src": "assets/parts/expr_shy_nomouth.png",       "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_angry_nomouth",     "src": "assets/parts/expr_angry_nomouth.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_surprised_nomouth", "src": "assets/parts/expr_surprised_nomouth.png", "parallax": { "x": 9,  "y": 5 } },
+    { "id": "expr_closed_nomouth",    "src": "assets/parts/expr_closed_nomouth.png",    "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_small",    "src": "assets/parts/mouth_small.png",    "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_half",     "src": "assets/parts/mouth_half.png",     "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_a",        "src": "assets/parts/mouth_a.png",        "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_i",        "src": "assets/parts/mouth_i.png",        "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_u",        "src": "assets/parts/mouth_u.png",        "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_e",        "src": "assets/parts/mouth_e.png",        "parallax": { "x": 9,  "y": 5 } },
+    { "id": "mouth_o",        "src": "assets/parts/mouth_o.png",        "parallax": { "x": 9,  "y": 5 } },
+    { "id": "front_hair",     "src": "assets/parts/front_hair.png",     "parallax": { "x": 13, "y": 7 } }
+  ]
+}

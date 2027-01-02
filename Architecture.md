@@ -21,12 +21,14 @@ flowchart TD
     Engine -->|"16kHz PCM"| Prosody["prosody_lite (純NumPy)\n語尾伸び・疑問上昇調・声のテンション"]
     Engine -->|"増分音声"| ASR["speech.cpp ASR (:7860)\ncohere-transcribe-2.0-nano"]
 
-    subgraph Brain["StreamingKVBrain (単一GGUFモデル・3シーケンスKV共有)"]
+    subgraph Brain["StreamingKVBrain (単一GGUFモデル・最大4シーケンス)"]
         Seq0["seq_id=0: Talker (前景対話)\n・LCP差分TextKV同期 + 句ピン留め\n・1トークンプローブ P(W/B/S/I) → seq_rm\n・文節KVチェックポイント + Lookaheadスロットル"]
         Seq1["seq_id=1: Overlap (発話中監視)\n・再生済/未再生コンテキスト常駐\n・C / H / Y / T プローブ → seq_rm"]
+        Seq3["seq_id=3: Vision (画面への音声質問で取得した静止画)"]
         Seq2["seq_id=2: Planner / Thinker (背景思考)\n・_PriorityRLock 1トークン刻みプリエンプション\n・[facts] / [steer] / [plan] ホワイトボード更新"]
     end
 
+    Share["画面への音声質問で取得した静止画"] --> Seq3 -->|"要約"| Seq2
     ASR -->|"LCP差分テキスト"| Seq0
     ASR -->|"割り込みテキスト"| Seq1
     Prosody -->|"輪郭メモ (エフェメラル)"| Seq0
@@ -43,15 +45,16 @@ flowchart TD
 
 ## 2. コアコンポーネント詳細
 
-### 2.1 単一モデル 3 シーケンス KV 管理 (`duplex_kit/llm/streaming_kv_brain.py`)
+### 2.1 単一モデルのマルチシーケンス KV 管理 (`duplex_kit/llm/streaming_kv_brain.py`)
 
-単一の GGUF モデル（例: Gemma 4 12B `Q4_K_M`）をインプロセスでロードし、KV キャッシュを 3 つの独立シーケンスに分割して駆動します。
+単一の GGUF モデル（例: Gemma 4 12B `Q4_K_M`）をインプロセスでロードし、画像対応時は画面解析用の4本目を確保します。既定の総コンテキスト長 16,384 では4本のシーケンスにそれぞれ 4,096 トークンを割り当てます。
 
 | シーケンス | 役割 | 主なメカニズム |
 | :--- | :--- | :--- |
 | **`seq_id=0`** | 前景 Talker & 意味プローブ | `_TextTurnInputFeeder` が ASR 仮説の LCP（最長共通接頭辞）差分のみを KV へ追記。2.6 秒以上の有声＋息継ぎ無音で句をピン留めし、長話でも ASR 窓長を一定に保つ。プローブ時は制御タグ `[W]/[B]/[S]/[I]` の 1 トークン確率を観測後に `seq_rm` で即ロールバックする。 |
 | **`seq_id=1`** | AI 発話中オーバーラップ判定 | システムプロンプトを常駐させ、AI 発話中のユーザー発声検知時に「AI 再生済みテキスト」「AI 未再生予定テキスト」「割り込み発話」をプリフィルして `CONTINUE (C)` / `HOLD (H)` / `YIELD (Y)` / `STEER (T)` を判定する。 |
 | **`seq_id=2`** | 背景 Planner / Thinker | `_PriorityRLock.background()` により前景を 15〜25ms 以上ブロックせず 1 トークン刻みで実行。発話中の `[facts]` / `[steer]` / `[plan]` 起票・リプランと、ターン完了後の `committed_board` 要約蒸留を担当する。 |
+| **`seq_id=3`** | 画面解析 | 独立した生成番号と中断フラグを持ち、解析後は画像の KV を破棄する。GPU は共有し、発話優先時は次の処理単位まで待機する。 |
 
 - **未発話中断時の KV 汚染防止**: 発声完了前（`spoken_text == ""`）に `YIELD` やロールバックが発生した場合は、`[S]「…」` を書き込まずサイレントタグ `[I]` で閉じることで、次ターン以降で LLM が無言（`…`）を自己模倣するループを防止します。
 

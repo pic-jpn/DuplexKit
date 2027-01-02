@@ -348,9 +348,8 @@
       return;
     }
     const availTag = found.available ? "Available" : "Model/mmproj file not found";
-    const modeLabel = found.mmproj_filename
-      ? `Streaming Audio KV (${found.mmproj_filename})`
-      : "TextKV (Streaming ASR)";
+    const audioMode = found.input_mode === "audio_stream" ? "Streaming Audio KV" : "TextKV (Streaming ASR)";
+    const modeLabel = found.mmproj_filename ? `${audioMode} + Vision (${found.mmproj_filename})` : audioMode;
     modelPresetDesc.textContent = `${found.description} (${availTag})`;
     modelPresetPathHint.textContent = `Model: ${found.model_filename} | Mode: ${modeLabel} | Prompt: ${(found.values && found.values["prompts.foreground_system"]) || "prompts/foreground_system.txt"}`;
   }
@@ -707,9 +706,16 @@
     });
   }
 
+  const studio = createStudio(sendRealtimeEvent);
+
   function handleRealtimeEvent(evt) {
+    studio.receive(evt);
     const type = evt.type || "";
     switch (type) {
+      case "agent.playback.stop":
+        workletNode?.port.postMessage({ type: "clear_playback" });
+        currentAiSpan = null;
+        break;
       case "session.created":
         logEvent(`session.created (${evt.session && evt.session.model})`);
         sendSessionUpdate();
@@ -879,6 +885,7 @@
         if (d.type !== "pcm_in") return;
         const micRms = d.micRms || 0;
         const outRms = d.outRms || 0;
+        studio.volume(outRms);
         micRmsText.textContent = micRms.toFixed(3);
         aiRmsText.textContent = outRms.toFixed(3);
         statBufMs.textContent = String(d.bufferedMs || 0);
@@ -904,6 +911,7 @@
   }
 
   function stopCall() {
+    studio.disconnect();
     isRunning = false;
     if (ws) {
       try { ws.close(); } catch (_) {}
@@ -959,6 +967,7 @@
     }
   });
 
+  $("btnChooseRef").addEventListener("click", () => refWavInput.click());
   refWavInput.addEventListener("change", async () => {
     const file = refWavInput.files && refWavInput.files[0];
     if (!file) return;

@@ -22,7 +22,8 @@ DuplexKit separates Speech I/O (`speech.cpp`), the OpenAI-compatible API Server 
   └── StreamingKVBrain (in-process)  Single-model multi-seq KV sharing via duplex.cpp / llama.cpp
         ├── seq_id=0 : Foreground real-time dialogue (incremental TextKV)
         ├── seq_id=1 : Overlap & barge-in monitor while AI is speaking (C / H / Y / T)
-        └── seq_id=2 : Background Thinker (Thought Board memory & steering)
+        ├── seq_id=2 : Background Thinker (Thought Board memory & steering)
+        └── seq_id=3 : Screen analysis (vision enabled)
         │  OpenAI-compatible /v1/audio/transcriptions & /v1/audio/speech
         ▼
 [speech.cpp Server]                  (:7860 — external speech backend)
@@ -39,18 +40,18 @@ DuplexKit separates Speech I/O (`speech.cpp`), the OpenAI-compatible API Server 
 
 Rather than requiring end-to-end duplex fine-tuning, DuplexKit orchestrates standard text LLMs and zero-shot TTS with five real-time control mechanisms:
 
-1. **Single-Model Multi-Seq KV Sharing (`seq_id=0 / 1 / 2`)**
-   - A single loaded GGUF model (e.g. Gemma 4 12B Q4_K_M) shares its weights across three KV sequences.
+1. **Single-Model Multi-Seq KV Sharing (`seq_id=0 / 1 / 2 / 3`)**
+   - A single loaded GGUF model (e.g. Gemma 4 12B Q4_K_M) shares its weights across three conversation sequences and, for vision presets, a fourth sequence for screen analysis.
    - `seq_id=0` incrementally prefills streaming ASR transcripts via Longest Common Prefix (LCP) diffing, while `seq_id=2` (Thinker) runs in short preemptive `_PriorityRLock.background()` slices so foreground latency stays low ([duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)).
 
    ```python
    # duplex_kit/llm/streaming_kv_brain.py
-   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
+   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker), seq_id=3 (vision)
    with self._lock.background():
        if _is_aborted():
            break
-       self.pos2 = self.driver.decode_tokens(
-           [tid], self.pos2, seq_id=self._seq_think, need_last_logit=True
+       state.pos = self.driver.decode_tokens(
+           [tid], state.pos, seq_id=state.seq_id, need_last_logit=True
        )
    ```
 

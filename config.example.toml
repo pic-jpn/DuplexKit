@@ -29,14 +29,17 @@ api_base_url = "http://127.0.0.1:8000"
 [llm]
 # Path to GGUF model (e.g. Gemma 4 12B Q4_K_M). Empty = auto-resolve under %LOCALAPPDATA%/DuplexKit/models or ~/.local/share/duplexkit/models
 model_path = ""
+# Set the matching Gemma 4 vision projector and keep ASR for voice input.
+mmproj_path = ""
+force_text_audio = true
 # Directory containing llama.dll / libllama.so (and optional duplex_kv_shim)
 llama_dir = ""
 # Optional ROCm bin directory on Windows (e.g. "C:\\Program Files\\AMD\\ROCm\\7.2\\bin")
 rocm_bin = ""
 # Model KV profile ("auto" detects from GGUF metadata)
 profile = "auto"
-# Total KV cache context size shared across seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
-n_ctx = 12288
+# Total KV context shared by seq_id=0 (foreground), 1 (overlap), 2 (thinker) and optionally 3 (vision)
+n_ctx = 16384
 # Number of GPU layers (-1 = all layers on GPU)
 n_gpu_layers = -1
 # Foreground sampling temperature

@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9.0",
     "numpy>=1.26.0",
+    "pillow>=11",
     "pymecari>=0.1.0",
     "pyopenjtalk-plus>=0.4.1",
     "torch>=2.2.0",
@@ -23,3 +24,6 @@ duplexkit-ui = "ui.serve:main"
 
 [tool.setuptools.packages.find]
 include = ["duplex_kit*", "server*", "ui*"]
+
+[tool.setuptools.package-data]
+ui = ["*.html", "*.js", "*.css", "live2d/*.html", "live2d/src/*.js", "live2d/assets/parts/*.json", "live2d/assets/parts/*.png"]

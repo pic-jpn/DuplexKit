@@ -20,6 +20,9 @@ import tempfile
 import time
 from typing import Any, Dict, Optional
 import uuid
+import os
+
+from duplex_kit.agent.coordinator import AgentSession
 
 from aiohttp import WSMsgType, web
 import numpy as np
@@ -78,6 +81,12 @@ class DuplexAPIServer:
         self._active_ws: Optional[web.WebSocketResponse] = None
         self._active_session_done: Optional[asyncio.Event] = None
         self._model_reload_lock = asyncio.Lock()
+
+    def _agent_allowed(self, request):
+        port = int(os.getenv("DUPLEX_UI_PORT", self.config.ui.port))
+        return request.remote in ("127.0.0.1", "::1") and request.headers.get("Origin") in {
+            f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"
+        }
 
     @property
     def active_model_id(self) -> str:
@@ -498,6 +507,7 @@ class DuplexAPIServer:
         default_spk = self.config.get_speaker(self.config.tts.default_speaker_id)
         default_ref_wav = self.config.tts.resolved_ref_wav()
         session_id = _new_id("sess")
+        agent = None
 
         audio_io = LocalFullDuplexAudioIO(
             engine=self.engine,
@@ -603,6 +613,12 @@ class DuplexAPIServer:
                 block_on_generation=False,
             )
             proc_ms = (time.perf_counter() - t0) * 1000.0
+            if agent:
+                if step_res.barge_in_triggered:
+                    agent.cancel()
+                if step_res.recognized_user_text:
+                    agent.start(step_res.recognized_user_text, capture=step_res.screen_requested,
+                                action=step_res.panel_action)
 
             new_latency: Optional[Dict[str, float]] = None
             if len(session.turn_latency_logs) > last_latency_count:
@@ -787,7 +803,15 @@ class DuplexAPIServer:
 
                 evt_type = str(evt.get("type") or "")
 
-                if evt_type == "input_audio_buffer.append":
+                if evt_type.startswith("agent."):
+                    if not self._agent_allowed(request):
+                        await ws.send_json({"type": "agent.error", "message": "Agent requires the local UI origin"})
+                        continue
+                    if evt_type == "agent.configure" and not agent:
+                        agent = AgentSession(self.engine, session, ws.send_json)
+                    if agent:
+                        await agent.handle(evt)
+                elif evt_type == "input_audio_buffer.append":
                     audio_b64 = evt.get("audio") or ""
                     if not audio_b64:
                         continue
@@ -850,6 +874,9 @@ class DuplexAPIServer:
                     await _finish_response_if_active()
                     in_pcm_buf = np.zeros(0, dtype=np.float32)
                     audio_io.aec.reset()
+                    if agent:
+                        agent.close()
+                        agent = None
                     session.close()
                     session = await asyncio.to_thread(
                         self.engine.start_session,
@@ -875,6 +902,8 @@ class DuplexAPIServer:
                     await ws.send_json({"type": "input_audio_buffer.cleared", "event_id": _new_id("evt")})
 
                 elif evt_type == "response.cancel":
+                    if agent:
+                        agent.cancel()
                     with session.state_lock:
                         session.generation_epoch += 1
                     session.vocal_buffer.interrupt_barge_in()
@@ -889,6 +918,8 @@ class DuplexAPIServer:
         except Exception as exc:
             print(f"[Realtime WS] session exception: {exc}", flush=True)
         finally:
+            if agent:
+                agent.close()
             session.close()
             my_done.set()
             if self._active_ws is ws:

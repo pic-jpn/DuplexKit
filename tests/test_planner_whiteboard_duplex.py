@@ -203,6 +203,43 @@ class TestPlannerWhiteboardDuplex(unittest.TestCase):
         finally:
             thinker.close()
 
+    def test_agent_frame_uses_dedicated_vision_sequence(self):
+        from unittest.mock import Mock
+        driver = _FakeKVDriver()
+        brain = StreamingKVBrain(driver=driver, mmproj_path="fake-mmproj.gguf", enable_think_seq=True,
+                                 profile=resolve_model_profile(driver.capabilities(), profile_name="gemma4"),
+                                 enable_prosody=False)
+        brain.supports_vision = True
+        driver.image_rgb = Mock(side_effect=lambda seq, pos, *rest: pos + 24)
+        driver.set_scripted_replies(["画面の説明"])
+        try:
+            self.assertEqual(brain.n_ctx, 16384)
+            self.assertEqual(brain.n_ctx_seq, 4096)
+            start = brain.pos0
+            stream = brain.think_chat_stream([{"role":"user", "content":"説明"}],
+                                              enable_thinking=False, image_rgb=(bytes(12), 2, 2))
+            first = next(stream)
+            brain._think_abort_event.set()
+            reply = first + "".join(stream)
+            self.assertIn("画面の説明", reply)
+            self.assertEqual(driver.image_rgb.call_args.args[0], 3)
+            self.assertEqual(brain.pos0, start)
+            self.assertEqual(brain._think.pos, 0)
+            self.assertEqual(brain._vision.pos, brain._vision.system_pos)
+            brain._think_abort_event.clear()
+            driver.set_scripted_replies(["もう一度説明します"])
+            stream = brain.think_chat_stream(
+                [{"role": "user", "content": "説明"}],
+                enable_thinking=False, image_rgb=(bytes(12), 2, 2),
+            )
+            next(stream)
+            brain.cancel_vision()
+            self.assertEqual(list(stream), [])
+            self.assertFalse(brain._think_abort_event.is_set())
+            self.assertEqual(brain._vision.pos, brain._vision.system_pos)
+        finally:
+            brain.close()
+
     def test_talker_throttling_rollback_and_2phase_merge(self) -> None:
         driver = _FakeKVDriver()
         brain = StreamingKVBrain(

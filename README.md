@@ -1,5 +1,7 @@
 # DuplexKit
 
+[Live Studio のエージェント設定](docs/live-studio-agent.md) — Live2D、Web・画像検索、音声で依頼したときだけの画面認識、OpenAI への任意の相談。
+
 [English README](README.en.md)
 
 **DuplexKit** は、**`duplex.cpp` のリファレンス実装・動作確認環境** として使える、シンプルな **Single-Model Multi-Seq TextKV** 全二重（Full-Duplex）音声対話アプリケーションです。
@@ -22,7 +24,8 @@ DuplexKit は「音声 I/O（ASR/TTS）」「OpenAI 互換 API サーバー（LL
   └── StreamingKVBrain (in-process)  duplex.cpp / llama.cpp による1モデル・マルチKV共有
         ├── seq_id=0 : 前景リアルタイム対話 (TextKV 増分プリフィル)
         ├── seq_id=1 : AI発話中の割り込み・掛け合い監視 (C / H / Y / T)
-        └── seq_id=2 : 裏思考ボード更新器 (Thinker / Thought Board)
+        ├── seq_id=2 : 裏思考ボード更新器 (Thinker / Thought Board)
+        └── seq_id=3 : 画面解析（画像対応時）
         │  OpenAI 互換 /v1/audio/transcriptions & /v1/audio/speech
         ▼
 [speech.cpp Server]                  (:7860 — 外部音声バックエンド)
@@ -39,18 +42,18 @@ DuplexKit は「音声 I/O（ASR/TTS）」「OpenAI 互換 API サーバー（LL
 
 専用の音声対話ファインチューニングを行わず、既存の汎用 LLM と TTS の組み合わせで自然な掛け合いを実現するため、DuplexKit 側では以下の制御を行っています。
 
-1. **1モデル・マルチシーケンス KV 共有（`seq_id=0 / 1 / 2`）**
-   - ロードした単一モデル（例：Gemma 4 12B Q4_K_M）の重みを共有したまま、KV キャッシュを 3 つのシーケンスに分離します。
+1. **1モデル・マルチシーケンス KV 共有（`seq_id=0 / 1 / 2 / 3`）**
+   - ロードした単一モデル（例：Gemma 4 12B Q4_K_M）の重みを共有したまま、会話・割り込み・思考に加え、画像対応プリセットでは画面解析に専用の KV を割り当てます。
    - 前景の `seq_id=0` はストリーミング ASR の差分テキストを LCP（最長共通接頭辞）で増分プリフィルし、裏側の `seq_id=2`（Thinker）は `_PriorityRLock` の `background()` で 1 トークン刻みにプリエンプティブ実行するため、前景の応答レイテンシを邪魔しません（[duplex_kit/llm/streaming_kv_brain.py](duplex_kit/llm/streaming_kv_brain.py)）。
 
    ```python
    # duplex_kit/llm/streaming_kv_brain.py
-   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker)
+   # seq_id=0 (foreground), seq_id=1 (overlap), seq_id=2 (thinker), seq_id=3 (vision)
    with self._lock.background():
        if _is_aborted():
            break
-       self.pos2 = self.driver.decode_tokens(
-           [tid], self.pos2, seq_id=self._seq_think, need_last_logit=True
+       state.pos = self.driver.decode_tokens(
+           [tid], state.pos, seq_id=state.seq_id, need_last_logit=True
        )
    ```
 

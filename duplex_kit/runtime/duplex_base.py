@@ -136,6 +136,12 @@ class DuplexSessionContext:
     frame_index: int = 0
     generation_epoch: int = 0
     active_gen_thread: Optional[Thread] = None
+    agent_revision: int = 0
+    voice_screen: bool = False
+    agent_enabled: bool = False
+    agent_web: bool = False
+    agent_images: bool = False
+    panel_open: bool = False
     prev_ai_turn_active: bool = False
     steer_cooldown_until_frame: int = 0
     last_bc_frame: int = -100
@@ -170,6 +176,8 @@ class FrameStepResult:
     backchannel_text: Optional[str] = None
     user_backchannel_text: Optional[str] = None
     recognized_user_text: Optional[str] = None
+    screen_requested: bool = False
+    panel_action: str = ""
     user_asr_partial: Optional[str] = None
     ai_style_directive: Optional[SpeechStyleDirective] = None
     thought_board: Optional[Dict[str, Any]] = None

@@ -430,7 +430,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self.enable_listening_backchannel = bool(getattr(d, "enable_listening_backchannel", True))
         self.enable_reaction_bridge = bool(getattr(d, "enable_reaction_bridge", False))
         self.turn_policy = TurnPolicy(
-            gemma12_text=detect_active_model_preset(config) == "gemma4_12b_q4",
+            gemma12_text=detect_active_model_preset(config) in ("gemma4_12b_q4", "gemma4_12b_q4_vision"),
             speak_prob_paused_threshold=self.speak_prob_paused_threshold,
             bc_cooldown_floor_frames=self.bc_cooldown_frames,
         )
@@ -1191,10 +1191,20 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         self._commit_listening_turn_locked(session, st, epoch, probe_ms=0.0)
 
     def _commit_listening_turn_locked(self, session, st: _StreamingKVState, epoch: int, *, probe_ms: float) -> None:
+        from duplex_kit.agent.vision import requests_screen
+        from duplex_kit.agent.intent import panel_action
+
         final_asr = st.last_asr_text
+        action = panel_action(session, final_asr)
+        screen = not action and session.voice_screen is True and bool(final_asr) and requests_screen(final_asr)
         st.last_asr_text = ""
         if final_asr:
-            session.pending_events.put({"type": "asr_final", "text": final_asr})
+            event = {"type": "asr_final", "text": final_asr}
+            if screen:
+                event["screen"] = True
+            if action:
+                event["panel_action"] = action
+            session.pending_events.put(event)
         recent_bc_copy = list(st.turn_bc_texts)
         spec_ready = st.spec_first_clause
         st.spec_first_clause = None
@@ -1204,6 +1214,13 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         st.last_user_activity_ts = time.monotonic()
         st.turn_chunk_frames.clear()
         st.turn_bc_texts.clear()
+        if screen or action:
+            # Drop speculative speech before the first clause can reach playback.
+            st.speak_in_flight = False
+            st.sb_pcm_16k.clear()
+            st.sb_turn_started = False
+            self.kv_client.turn_cancel()
+            return
         self._launch_kv_speak_stream(
             session,
             epoch,
@@ -1802,19 +1819,27 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         tool_name: str,
         tool_result: Any,
         epoch: int,
+        agent_revision: Optional[int] = None,
     ) -> None:
         """Stream spoken report after an async tool completes, seamlessly queued behind any filler."""
         result_json = json.dumps(tool_result, ensure_ascii=False)
         st = self._get_kv_state(session)
 
+        prev_th = session.active_gen_thread
+
+        def stale() -> bool:
+            return (session.closed or session.generation_epoch != epoch or
+                    (agent_revision is not None and session.agent_revision != agent_revision))
+
         def _followup_worker() -> None:
             # Wait briefly if initial filler stream is still finishing so KV seq_id=0 stays clean
-            prev_th = session.active_gen_thread
             if prev_th is not None and prev_th.is_alive() and prev_th is not threading.current_thread():
                 prev_th.join(timeout=3.0)
+                if prev_th.is_alive():
+                    return
 
             with session.state_lock:
-                if session.closed or session.generation_epoch != epoch:
+                if stale() or st.turn_active or st.overlap_active or st.speak_in_flight:
                     return
                 if not session.vocal_buffer.is_speaking_turn:
                     session.vocal_buffer.start_new_assistant_turn()
@@ -1825,6 +1850,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             )
 
             def _event_iter() -> Iterator[LLMStreamEvent]:
+                if tool_name == "agent_notice":
+                    # Configuration notices must not be paraphrased by the model.
+                    yield from parser.feed(tool_result)
+                    yield from parser.finalize()
+                    return
                 for ev in self.kv_client.turn_tool_result_stream(
                     tool_name=tool_name,
                     result_json=result_json,
@@ -1832,7 +1862,7 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     temperature=self.config.llm_temperature,
                 ):
                     with session.state_lock:
-                        if session.closed or session.generation_epoch != epoch:
+                        if stale():
                             return
                     if ev.get("event") == "token":
                         piece = str(ev.get("text", ""))
@@ -1855,20 +1885,19 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         continue
                     clause_text = ev_out.text.strip()
                     with session.state_lock:
-                        if session.closed or session.generation_epoch != epoch:
+                        if stale():
                             return
-                        session.current_planned_assistant_text += clause_text
                     wav = self.tts_backend.synthesize_clause(clause_text, session.speaker_profile, style=ev_out.style)
                     with session.state_lock:
                         if (
-                            session.closed
-                            or session.generation_epoch != epoch
+                            stale()
                             or st.turn_active
                             or st.overlap_active
                             or st.speak_in_flight
                         ):
                             return
                         if wav is not None and wav.numel() > 0:
+                            session.current_planned_assistant_text += clause_text
                             session.vocal_buffer.enqueue_clause_waveform(
                                 wav,
                                 text=clause_text,
@@ -2637,6 +2666,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         bc_text = None
         user_bc_text: Optional[str] = None
         recognized_user_text: Optional[str] = None
+        screen_requested = False
+        action = ""
         user_asr_partial: Optional[str] = None
         dispatched_tool_call: Optional[str] = None
         thought_board_payload: Optional[Dict[str, Any]] = None
@@ -2659,6 +2690,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                 elif etype == "asr_partial":
                     user_asr_partial = str(ev.get("text") or "") or None
                 elif etype == "asr_final":
+                    screen_requested = bool(ev.get("screen"))
+                    action = ev.get("panel_action", "")
                     recognized_user_text = str(ev.get("text") or "") or None
                 elif etype == "tool_call":
                     tname = str(ev.get("name") or "")
@@ -3003,35 +3036,14 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         is_text_only=(self.active_input_mode == "text_only"),
                     )
                     if timed_out:
-                        recent_bc_copy = list(st.turn_bc_texts)
-                        spec_ready = st.spec_first_clause
-                        st.spec_first_clause = None
-                        st.spec_prefetch_epoch += 1
-                        st.turn_active = False
-                        st.turn_chunk_frames.clear()
-                        st.turn_bc_texts.clear()
                         if can_safety_commit:
-                            st.speak_in_flight = True
-                            st.last_user_activity_ts = time.monotonic()
-                            final_asr = st.last_asr_text
-                            st.last_asr_text = ""
-                            if final_asr:
-                                session.pending_events.put({"type": "asr_final", "text": final_asr})
-                            print(
-                                f"[StreamingKV] safety-commit after {st.turn_silence_frames*0.08:.2f}s silence "
-                                f"(voiced={st.turn_voiced_frames})",
-                                flush=True,
-                            )
-                            self._launch_kv_speak_stream(
-                                session,
-                                epoch,
-                                probe_ms=0.0,
-                                recent_bc=recent_bc_copy,
-                                prefetched=spec_ready,
-                                silence_frames=st.turn_silence_frames,
-                                user_transcript=final_asr,
-                            )
+                            self._commit_listening_turn_locked(session, st, epoch, probe_ms=0.0)
                         else:
+                            st.spec_first_clause = None
+                            st.spec_prefetch_epoch += 1
+                            st.turn_active = False
+                            st.turn_chunk_frames.clear()
+                            st.turn_bc_texts.clear()
                             st.last_asr_text = ""
                             Thread(target=self.kv_client.turn_cancel, daemon=True).start()
 
@@ -3061,6 +3073,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
             backchannel_text=bc_text,
             user_backchannel_text=user_bc_text,
             recognized_user_text=recognized_user_text,
+            screen_requested=screen_requested,
+            panel_action=action,
             user_asr_partial=user_asr_partial,
             thought_board=thought_board_payload,
         )

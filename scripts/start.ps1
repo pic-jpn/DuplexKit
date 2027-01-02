@@ -37,29 +37,32 @@ if ((Test-Path $cfgPathToCheck) -and (Test-Path $qwenTtsMgr)) {
     }
 }
 
-$winVenvDir = Join-Path $env:LOCALAPPDATA "DuplexKit\.venv-web"
+$winVenvDir = Join-Path $rootDir ".venv"
 $winVenvPy = Join-Path $winVenvDir "Scripts\python.exe"
 
 function Resolve-Python {
     if (Test-Path $winVenvPy) {
-        & $winVenvPy -c "import torch, aiohttp, numpy" 2>$null
+        & $winVenvPy -c "import torch, aiohttp, numpy, ddgs, PIL" 2>$null
         if ($LASTEXITCODE -eq 0) { return $winVenvPy }
     }
-    & python -c "import torch, aiohttp, numpy" 2>$null
+    & python -c "import torch, aiohttp, numpy, ddgs, PIL" 2>$null
     if ($LASTEXITCODE -eq 0) { return "python" }
     Write-Host "=== Setting up Python venv ($winVenvDir) ===" -ForegroundColor Cyan
     if (-not (Test-Path $winVenvPy)) {
         & python -m venv $winVenvDir
         if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $winVenvDir" }
     }
-    & $winVenvPy -m pip install --upgrade pip
-    & $winVenvPy -m pip install aiohttp numpy pymecari pyopenjtalk-plus
-    & $winVenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+    & $winVenvPy -m ensurepip --upgrade | Out-Host
+    & $winVenvPy -m pip install "ddgs>=9.5,<10" "pillow>=11" aiohttp numpy pymecari pyopenjtalk-plus | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install DuplexKit dependencies" }
+    & $winVenvPy -m pip install torch --index-url https://download.pytorch.org/whl/cpu | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install torch" }
     return $winVenvPy
 }
 
 $pyExe = Resolve-Python
 $env:DUPLEX_ASR_MODEL = $AsrModel
+$env:DUPLEX_UI_PORT = "$UiPort"
 $env:PYTHONPATH = $rootDir
 $env:KMP_DUPLICATE_LIB_OK = "TRUE"
 

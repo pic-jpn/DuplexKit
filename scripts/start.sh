@@ -42,7 +42,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "${PYTHON_BIN:-}" && -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+fi
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+export DUPLEX_UI_PORT="$UI_PORT"
 export DUPLEX_ASR_MODEL="$ASR_MODEL"
 export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 

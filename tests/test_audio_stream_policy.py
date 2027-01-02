@@ -98,6 +98,31 @@ class FrameTurnTests(unittest.TestCase):
             silence_frames=3, user_transcript="今日は晴れです",
         )
 
+    def test_screen_question_discards_speculative_reply(self):
+        self.session = Mock(voice_screen=True)
+        self.engine.kv_client = Mock()
+        self.engine._launch_kv_speak_stream = Mock()
+        self.state.last_asr_text = "この画面に出ているのは何？"
+        self.state.spec_first_clause = {"spoken_text": "先読み"}
+        self.engine._commit_listening_turn_locked(self.session, self.state, 1, probe_ms=0)
+        self.session.pending_events.put.assert_called_once_with(
+            {"type": "asr_final", "text": "この画面に出ているのは何？", "screen": True})
+        self.engine.kv_client.turn_cancel.assert_called_once()
+        self.engine._launch_kv_speak_stream.assert_not_called()
+        self.assertIsNone(self.state.spec_first_clause)
+        self.assertFalse(self.state.speak_in_flight)
+
+    def test_voice_dismiss_uses_final_asr_without_playing_prefetch(self):
+        self.session = Mock(agent_enabled=True, panel_open=True, voice_screen=True)
+        self.engine.kv_client = Mock()
+        self.engine._launch_kv_speak_stream = Mock()
+        self.state.last_asr_text = "元に戻る。"
+        self.engine._commit_listening_turn_locked(self.session, self.state, 1, probe_ms=0)
+        self.session.pending_events.put.assert_called_once_with(
+            {"type":"asr_final", "text":"元に戻る。", "panel_action":"dismiss"})
+        self.engine.kv_client.turn_cancel.assert_called_once()
+        self.engine._launch_kv_speak_stream.assert_not_called()
+
     def test_frame_recheck_protects_current_utterance(self):
         self.session = Mock(turn_eagerness="medium")
         self.engine._launch_kv_speak_stream = Mock()
